@@ -147,6 +147,7 @@ void Manager::platformInitialize()
         if (ret == OOB_SUCCESS)
         {
             familyId = platInfo->family;
+            cpuModel = platInfo->model;
             break;
         }
         lg2::error("Failed to get processor info. RET: {RET}", "RET", ret);
@@ -4048,6 +4049,62 @@ void Manager::dumpProcErrorSection(
     }
 }
 
+// DIMM channel letter for one UMC instance.
+//
+// SP7 (and other non-SP8 models): each DDR5 channel is one UMC pair (2k and
+// 2k+1). Within an IOD the letter is the bit-reversed pair index, counted
+// down from the last letter of that IOD (existing SP7 Table 304 order).
+//
+// SP8 (models 90h-9Bh and A0h-ABh): APML UMC 0-7 are UMC instances 0-7 on
+// IO die 0 and APML UMC 8-15 are UMC instances 0-7 on IO die 1. The channel
+// follows the UMC to Memory Channel Mapping of the SP8 Memory Population
+// Guidelines (69036) Table 1:
+//   IO die 0: A = UMC 6/7, B = UMC 2/3, C = UMC 4/5, D = UMC 0/1
+//   IO die 1: E = UMC 6/7, F = UMC 2/3, G = UMC 4/5, H = UMC 0/1
+static bool isSp8Model(uint32_t model)
+{
+    return (model >= 0x90 && model <= 0x9B) || (model >= 0xA0 && model <= 0xAB);
+}
+
+static char dramCeccChannelLetter(uint32_t model, uint8_t umc)
+{
+    if (isSp8Model(model))
+    {
+        constexpr char sp8ChannelByUmc[] = {
+            'D', 'D', 'B', 'B', 'C', 'C', 'A', 'A', // IO die 0
+            'H', 'H', 'F', 'F', 'G', 'G', 'E', 'E', // IO die 1
+        };
+        if (umc >= sizeof(sp8ChannelByUmc))
+        {
+            return '\0';
+        }
+        return sp8ChannelByUmc[umc];
+    }
+
+    constexpr unsigned pairsPerIod = 8u;
+    constexpr unsigned reverseBits = 3u;
+    constexpr unsigned umcCount = pairsPerIod * 4u;
+
+    if (umc >= umcCount)
+    {
+        return '\0';
+    }
+
+    const unsigned pair = umc / 2u;
+    const unsigned iod = pair / pairsPerIod;
+    unsigned value = pair % pairsPerIod;
+    unsigned reversed = 0;
+
+    for (unsigned bit = 0; bit < reverseBits; ++bit)
+    {
+        reversed = (reversed << 1u) | (value & 1u);
+        value >>= 1u;
+    }
+
+    const unsigned offset = (pairsPerIod - 1u) - reversed;
+    return static_cast<char>('A' + (iod * pairsPerIod) + offset);
+}
+
 void Manager::harvestDramCeccErrorCounters(struct ras_rt_valid_err_inst inst,
                                            uint8_t socNum)
 {
@@ -4108,22 +4165,12 @@ void Manager::harvestDramCeccErrorCounters(struct ras_rt_valid_err_inst inst,
 
             lg2::info("Channel from the APML {CHN}", "CHN", ch_num);
 
-            std::map<int, char> dimmPairSequence = {
-                {0, 'H'},  {1, 'H'},  {2, 'D'},  {3, 'D'},  {4, 'F'},
-                {5, 'F'},  {6, 'B'},  {7, 'B'},  {8, 'G'},  {9, 'G'},
-                {10, 'C'}, {11, 'C'}, {12, 'E'}, {13, 'E'}, {14, 'A'},
-                {15, 'A'}, {16, 'P'}, {17, 'P'}, {18, 'L'}, {19, 'L'},
-                {20, 'N'}, {21, 'N'}, {22, 'J'}, {23, 'J'}, {24, 'O'},
-                {25, 'O'}, {26, 'K'}, {27, 'K'}, {28, 'M'}, {29, 'M'},
-                {30, 'I'}, {31, 'I'}};
-
-            char channel = '\0';
-
-            auto it = dimmPairSequence.find(ch_num);
-
-            if (it != dimmPairSequence.end())
+            char channel = dramCeccChannelLetter(cpuModel, ch_num);
+            if (channel == '\0')
             {
-                channel = it->second;
+                lg2::error("No DRAM channel letter for UMC {CHN} on model {MODEL}",
+                           "CHN", ch_num, "MODEL", cpuModel);
+                return;
             }
 
             std::string socNumStr = std::to_string(socNum);
