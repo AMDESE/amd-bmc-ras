@@ -535,6 +535,13 @@ class Manager : public amd::ras::Manager
      */
     void harvestDramCeccErrorCounters(struct ras_rt_valid_err_inst, uint8_t);
 
+    /** @brief Record one DRAM CECC runtime error info value.
+     *
+     * @param[in] socNum - Socket number of the processor.
+     * @param[in] dataOut - Runtime error info dword for one instance.
+     */
+    void updateDramCeccErrorCount(uint8_t socNum, uint32_t dataOut);
+
     /** @brief Harvest x86 exception core debug dump data.
      *
      * @details When SBRMI::RASStatus[7] (x86 exception bit) is set, this
