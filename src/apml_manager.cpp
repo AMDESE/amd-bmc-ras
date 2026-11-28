@@ -2009,7 +2009,7 @@ bool Manager::decodeInterrupt(uint8_t socNum)
     std::unique_lock lock(harvestMutex);
     struct ras_df_err_chk errorCheck = {};
     uint8_t buf;
-    bool fchHangError = false;
+    bool resetHangError = false;
     bool resetReady = false;
     bool runtimeError = false;
     bool nonMcaShutdownError = false;
@@ -2118,12 +2118,25 @@ bool Manager::decodeInterrupt(uint8_t socNum)
                 }
                 else if (buf & resetHangErr)
                 {
-                    lg2::info(
-                        "Socket {SOC}: System hang while resetting in syncflood. "
-                        "Manual immediate reset suggested.",
-                        "SOC", socNum);
+                    // As integ_sp8 (handleFchError): report the hang on
+                    // Redfish and leave the reset to the operator. Also
+                    // harvest and submit the Break Event CPER, as for a
+                    // control fabric error, so the hang has a record; the
+                    // recovery action stays skipped, whatever
+                    // SystemRecoveryMode is.
+                    const std::string rasErrMsg =
+                        "System hang while resetting in syncflood. "
+                        "Suggested next step is to do an additional manual "
+                        "immediate reset";
+                    lg2::error("Socket {SOC}: {MSG}", "SOC", socNum, "MSG",
+                               rasErrMsg);
+                    amd::ras::util::postRedfishEvent(
+                        "OpenBMC.0.1.CPUError", rasErrMsg,
+                        "xyz.openbmc_project.Logging.Entry.Level.Critical");
 
-                    fchHangError = true;
+                    harvestBreakEvent(socNum);
+                    cpuAlertProcessed.assign(cpuCount, true);
+                    resetHangError = true;
                 }
             }
             else
@@ -2216,8 +2229,7 @@ bool Manager::decodeInterrupt(uint8_t socNum)
             // implementation of SMU?
             writeOobRegister(socNum, 0x4C, buf);
 
-            if (fchHangError == true || runtimeError == true ||
-                nonMcaShutdownError == true)
+            if (runtimeError == true || nonMcaShutdownError == true)
             {
                 return true;
             }
@@ -2237,7 +2249,9 @@ bool Manager::decodeInterrupt(uint8_t socNum)
                         *conn, cperFilePath, socNum);
                 }
 
-                bool recoveryAction = true;
+                // A reset hang is recorded, not recovered: the BMC never
+                // resets for it (as before), the operator does.
+                bool recoveryAction = (resetHangError == false);
 
                 amd::ras::config::Manager::AttributeValue aifsArmed =
                     configMgr.getAttribute("AifsArmed");
