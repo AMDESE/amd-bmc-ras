@@ -64,12 +64,45 @@ constexpr size_t offHi1 = 4;
 constexpr size_t offLo2 = 8;
 constexpr size_t offHi2 = 12;
 constexpr size_t copySize = 4;
+// IA32/X64 MS Check structure ValidFields: bit 0 ErrorType, bit 1
+// ProcessorContextCorrupt, bit 2 Uncorrected, bit 5 Overflow (UEFI N.2.4.2.3)
+constexpr uint64_t msCheckValidBits = 0x27;
 constexpr size_t crashdump = 1;
 constexpr size_t shutdown = 2;
 constexpr size_t breakEvent = 3;
 constexpr uint16_t breakEventBanks = 1;
 constexpr size_t index28 = 28;
+// PCIe runtime error instance: dword 0 is the PMFW/MPRAS OOB AER payload
+// header ([7:0] firmware severity, [23:16] root port). It is stored at
+// PcieData[index28] (AMD OOB CPER layout, the first dword of the AER info
+// area as ADDC expects it); the AER extended capability follows at
+// PcieData[pcieAerIndex].
+constexpr size_t pcieAerIndex = index28 + 1;
+// The APML runtime error info request carries an 8-bit offset, so 0xFC is
+// the last 4-byte aligned offset that can be addressed.
+constexpr uint32_t maxRtErrOffset = 0xFC;
 constexpr size_t blockId25 = 25;
+constexpr size_t maxReportedMcaRecords = 64;
+constexpr size_t mcaStatusLoIdx = 2;
+constexpr size_t mcaStatusHiIdx = 3;
+constexpr size_t mcaIpidLoIdx = 10;
+constexpr size_t mcaIpidHiIdx = 11;
+// CrashDumpData[] holds length32 banks of mcaDataBankLen 32-bit words
+// (oem_cper.hpp). The 5Bh validity check returns 9-bit counts, so both have
+// to be bounded before they index the CPER buffers. The 5Ch read takes a
+// one-byte offset (0-255 bytes), so at most 64 32-bit words of a bank can be
+// read; a longer length would wrap the offset and re-read words 0-63.
+constexpr uint16_t maxMcaBanks = length32;
+constexpr uint16_t maxMcaWords = 64;
+static_assert(maxMcaWords <= mcaDataBankLen);
+constexpr uint8_t mcaDebugLogId = 32;
+// 6Ah retries: every 30 s for the first 10 attempts, then every 120 s. PMFW was
+// seen aborting 6Ah (OOB_MAILBOX_CMD_ABORTED) for more than 5 minutes after a
+// cold boot while the host was already running; give up after about 2 hours.
+constexpr int fatalDelayFastRetries = 10;
+constexpr int fatalDelayFastRetrySecs = 30;
+constexpr int fatalDelaySlowRetrySecs = 120;
+constexpr int fatalDelayRetryMax = 65;
 
 void writeOobRegister(uint8_t info, uint32_t reg, uint32_t value)
 {
@@ -120,7 +153,8 @@ Manager::Manager(amd::ras::config::Manager& manager,
     cfErrorReceived(false), McaErrorPollingEvent(nullptr),
     DramCeccErrorPollingEvent(nullptr), PcieAerErrorPollingEvent(nullptr),
     mcaErrorHarvestMtx(), dramErrorHarvestMtx(), pcieErrorHarvestMtx(),
-    conn(std::make_shared<sdbusplus::asio::connection>(io))
+    conn(std::make_shared<sdbusplus::asio::connection>(io)),
+    fatalDelayRetryTimer(io), fatalDelayRetryCount(0)
 {}
 
 void Manager::currentHostStateMonitor()
@@ -165,6 +199,7 @@ void Manager::currentHostStateMonitor()
 
             apmlInitialized = false;
             cfErrorReceived = false;
+            cfLatchLogged = false;
 
             if (*currentHostState !=
                 "xyz.openbmc_project.State.Host.HostState.Off")
@@ -245,6 +280,9 @@ void Manager::platformInitialize()
         lg2::info("Platform already initialized. Re-initializing after warm "
                   "reset or host state change");
         apmlInitialized = true;
+
+        // Soft repairs do not survive the host reset
+        amd::ras::util::ppr::resetRuntimePprHistory();
 
         for (size_t i : socIndex)
         {
@@ -553,7 +591,11 @@ void Manager::init()
                     "xyz.openbmc_project.State.Watchdog.TimerUse.BIOSFRB2")
                 {
                     cfErrorReceived = false;
+                    cfLatchLogged = false;
                     watchdogTimerCounter++;
+
+                    // Soft repairs do not survive the host reset
+                    amd::ras::util::ppr::resetRuntimePprHistory();
 
                     lg2::info("BIOS post complete. Clearing SBRMI alert mask");
                     for (size_t i : socIndex)
@@ -644,11 +686,13 @@ void Manager::configure()
     {
         gpioEventDescriptors.emplace_back(io);
 
-        requestGPIOEvents(socketNames[i],
-                          std::bind(&ras::apml::Manager::alertEventHandler,
-                                    this, std::ref(gpioEventDescriptors[i]),
-                                    std::ref(gpioLines[i]), socIndex[i]),
-                          gpioLines[i], gpioEventDescriptors[i]);
+        requestGPIOEvents(socketNames[i], gpioLines[i],
+                          gpioEventDescriptors[i]);
+
+        if (gpioEventDescriptors[i].is_open())
+        {
+            armAlertWait(gpioEventDescriptors[i], gpioLines[i], socIndex[i]);
+        }
     }
 }
 
@@ -786,8 +830,7 @@ void Manager::clearSbrmiAlertMask(uint8_t socNum)
 }
 
 void Manager::requestGPIOEvents(
-    const std::string& name, const std::function<void()>& handler,
-    gpiod::line& gpioLine,
+    const std::string& name, gpiod::line& gpioLine,
     boost::asio::posix::stream_descriptor& gpioEventDescriptor)
 {
     try
@@ -812,26 +855,6 @@ void Manager::requestGPIOEvents(
 
         // Assign the file descriptor to gpioEventDescriptor
         gpioEventDescriptor.assign(gpioLineFd);
-
-        // Set up asynchronous wait for events
-        gpioEventDescriptor.async_wait(
-            boost::asio::posix::stream_descriptor::wait_read,
-            [&name, handler](const boost::system::error_code ec) {
-                if (ec)
-                {
-                    if (ec == boost::asio::error::operation_aborted)
-                    {
-                        lg2::debug(
-                            "GPIO alert handler for {GPIO} canceled during shutdown",
-                            "GPIO", name);
-                        return;
-                    }
-                    lg2::error("GPIO alert handler error for {GPIO}: {ERROR}",
-                               "GPIO", name, "ERROR", ec.message().c_str());
-                    return;
-                }
-                handler();
-            });
     }
     catch (const std::exception& e)
     {
@@ -839,28 +862,15 @@ void Manager::requestGPIOEvents(
     }
 }
 
-void Manager::alertEventHandler(
+void Manager::armAlertWait(
     boost::asio::posix::stream_descriptor& apmlAlertEvent,
     const gpiod::line& alertLine, size_t socket)
 {
-    gpiod::line_event gpioLineEvent = alertLine.event_read();
-
-    if (gpioLineEvent.event_type == gpiod::line_event::FALLING_EDGE)
-    {
-        lg2::debug("Falling Edge: APML Alert received");
-
-        if (rcd == nullptr)
-        {
-            rcd = std::make_shared<FatalCperRecord>();
-        }
-
-        decodeInterrupt(socket);
-    }
-
     apmlAlertEvent.async_wait(
         boost::asio::posix::stream_descriptor::wait_read,
-        [this, alertLine, socket, apmlAlertEventPtr = &apmlAlertEvent](
-            const boost::system::error_code& ec) mutable {
+        [this, alertLinePtr = &alertLine, socket,
+         apmlAlertEventPtr = &apmlAlertEvent](
+            const boost::system::error_code& ec) {
             if (ec)
             {
                 if (ec == boost::asio::error::operation_aborted)
@@ -868,17 +878,194 @@ void Manager::alertEventHandler(
                     lg2::debug("GPIO APML alert event canceled during shutdown");
                     return;
                 }
-                lg2::error("APML alert handler error: {ERROR}", "ERROR",
-                           ec.message().c_str());
+                lg2::error("APML alert wait failed on socket {SOCKET}: {ERROR}. "
+                           "Waiting again in 1 second",
+                           "SOCKET", socket, "ERROR", ec.message().c_str());
+
+                // No event to read: wait again later instead of calling
+                // alertEventHandler(), whose event_read() would block.
+                auto retryTimer = std::make_shared<boost::asio::steady_timer>(
+                    io, std::chrono::seconds(1));
+                retryTimer->async_wait(
+                    [this, retryTimer, alertLinePtr, socket,
+                     apmlAlertEventPtr](const boost::system::error_code& tec) {
+                        if (tec)
+                        {
+                            return;
+                        }
+                        armAlertWait(*apmlAlertEventPtr, *alertLinePtr, socket);
+                    });
                 return;
             }
-            alertEventHandler(*apmlAlertEventPtr, alertLine, socket);
+            alertEventHandler(*apmlAlertEventPtr, *alertLinePtr, socket);
         });
+}
+
+void Manager::alertEventHandler(
+    boost::asio::posix::stream_descriptor& apmlAlertEvent,
+    const gpiod::line& alertLine, size_t socket)
+{
+    // An exception here would end io.run() and the service with it, losing
+    // the record being harvested. Log it and keep handling alerts.
+    try
+    {
+        gpiod::line_event gpioLineEvent = alertLine.event_read();
+
+        if (gpioLineEvent.event_type == gpiod::line_event::FALLING_EDGE)
+        {
+            lg2::debug("Falling Edge: APML Alert received");
+
+            if (rcd == nullptr)
+            {
+                rcd = std::make_shared<FatalCperRecord>();
+            }
+
+            decodeInterrupt(socket);
+        }
+    }
+    catch (const std::exception& e)
+    {
+        lg2::error("APML alert handling failed on socket {SOCKET}: {ERROR}",
+                   "SOCKET", socket, "ERROR", e.what());
+    }
+
+    armAlertWait(apmlAlertEvent, alertLine, socket);
+}
+
+bool Manager::filterReportedMcaRecords(uint16_t sectionCount,
+                                       uint16_t p0Count, uint8_t reqType)
+{
+    // Called with mcaErrorHarvestMtx held, after the bank images of all
+    // sections have been read into mcaPtr->McaErrorInfo[].DumpData.
+    //
+    // A runtime MCA record returned by the polling-mode validity check stays
+    // valid until PMFW clears the OOB MCA bank status. Reading it with
+    // GET_BMC_RAS_RUNTIME_ERR_INFO does not clear it, so the same record is
+    // returned on every poll. A record is identified by its socket and the
+    // full bank image (STATUS, ADDR, MISC0 error count, IPID, SYND, DESTAT,
+    // ...). A new hardware error changes the image (MISC0 error count or
+    // STATUS overflow), so it is still reported.
+    //
+    // Interrupt-mode harvests are always reported: PMFW raised an alert for
+    // them, which is a new event by definition.
+    std::map<std::vector<uint32_t>, uint32_t> currentRecords;
+    bool newRecordFound = false;
+
+    for (uint16_t i = 0; i < sectionCount; i++)
+    {
+        size_t soc = (i < p0Count) ? socIndex[0] : socIndex[1];
+        std::vector<uint32_t> record;
+        bool readFailed = false;
+
+        record.reserve(length32 + 1);
+        record.push_back(static_cast<uint32_t>(soc));
+        for (size_t d = 0; d < length32; d++)
+        {
+            uint32_t value = mcaPtr->McaErrorInfo[i].DumpData[d];
+            if (value == badData)
+            {
+                readFailed = true;
+            }
+            record.push_back(value);
+        }
+
+        uint64_t status =
+            (static_cast<uint64_t>(record[1 + mcaStatusHiIdx]) << 32) |
+            record[1 + mcaStatusLoIdx];
+        uint64_t ipid =
+            (static_cast<uint64_t>(record[1 + mcaIpidHiIdx]) << 32) |
+            record[1 + mcaIpidLoIdx];
+
+        // A record with failed reads is not a reliable identity.
+        if (readFailed)
+        {
+            newRecordFound = true;
+            continue;
+        }
+
+        auto it = reportedMcaRecords.find(record);
+        if (it == reportedMcaRecords.end())
+        {
+            newRecordFound = true;
+            currentRecords.emplace(std::move(record), 0);
+            lg2::debug("Socket {SOC}: new runtime MCA record ({MODE}), "
+                       "IPID {IPID}, MCA_STATUS {STATUS}",
+                       "SOC", soc, "MODE",
+                       (reqType == pollingMode) ? "polling" : "interrupt",
+                       "IPID", lg2::hex, ipid, "STATUS", lg2::hex, status);
+        }
+        else
+        {
+            currentRecords.emplace(std::move(record), it->second);
+        }
+    }
+
+    if (reqType != pollingMode)
+    {
+        amd::ras::config::Manager::AttributeValue mcaPolling =
+            configMgr.getAttribute("McaPollingEn");
+        bool* mcaPollingEn = std::get_if<bool>(&mcaPolling);
+
+        // Remember the records so the next poll does not report them again.
+        // Only needed when polling is on; bounded in case PMFW never drops
+        // them from the polling view.
+        if ((mcaPollingEn != nullptr) && (*mcaPollingEn == true))
+        {
+            for (auto& [record, count] : currentRecords)
+            {
+                reportedMcaRecords.try_emplace(record, count);
+            }
+            if (reportedMcaRecords.size() > maxReportedMcaRecords)
+            {
+                reportedMcaRecords.clear();
+            }
+        }
+        return true;
+    }
+
+    if (!newRecordFound)
+    {
+        for (auto& [record, count] : currentRecords)
+        {
+            count++;
+            uint64_t status =
+                (static_cast<uint64_t>(record[1 + mcaStatusHiIdx]) << 32) |
+                record[1 + mcaStatusLoIdx];
+            uint64_t ipid =
+                (static_cast<uint64_t>(record[1 + mcaIpidHiIdx]) << 32) |
+                record[1 + mcaIpidLoIdx];
+
+            if (count == 1)
+            {
+                lg2::info(
+                    "Socket {SOC}: runtime MCA record IPID {IPID}, "
+                    "MCA_STATUS {STATUS} is still valid in firmware. "
+                    "Already reported, no new CPER",
+                    "SOC", record[0], "IPID", lg2::hex, ipid, "STATUS",
+                    lg2::hex, status);
+            }
+            else
+            {
+                lg2::debug("Socket {SOC}: runtime MCA record IPID {IPID} "
+                           "still valid, polls skipped {COUNT}",
+                           "SOC", record[0], "IPID", lg2::hex, ipid, "COUNT",
+                           count);
+            }
+        }
+    }
+
+    // The polling-mode result is the full set of records that are valid now.
+    // Records that are gone are forgotten, so the same error is reported
+    // again if it is logged again later.
+    reportedMcaRecords = std::move(currentRecords);
+
+    return newRecordFound;
 }
 
 void Manager::harvestRuntimeErrors(uint8_t errorPollingType,
                                    struct ras_rt_valid_err_inst p0Inst,
-                                   struct ras_rt_valid_err_inst p1Inst)
+                                   struct ras_rt_valid_err_inst p1Inst,
+                                   uint8_t reqType)
 {
     uint32_t* severity = nullptr;
     uint64_t* checkInfo = nullptr;
@@ -916,8 +1103,8 @@ void Manager::harvestRuntimeErrors(uint8_t errorPollingType,
                                  sectionStart, severity, checkInfo);
 
             amd::ras::util::cper::dumpProcErrorInfoSection(
-                mcaPtr, p0Inst.number_of_inst, checkInfo, sectionStart,
-                cpuCount, cpuId);
+                mcaPtr, p0Inst.number_of_inst, checkInfo, sectionStart, 0,
+                cpuId);
         }
         if (p1Inst.number_of_inst != 0)
         {
@@ -927,8 +1114,23 @@ void Manager::harvestRuntimeErrors(uint8_t errorPollingType,
                                  sectionStart, severity, checkInfo);
 
             amd::ras::util::cper::dumpProcErrorInfoSection(
-                mcaPtr, p1Inst.number_of_inst, checkInfo, sectionStart,
-                cpuCount, cpuId);
+                mcaPtr, p1Inst.number_of_inst, checkInfo, sectionStart, 1,
+                cpuId);
+        }
+
+        // PMFW keeps returning a record from the polling-mode validity check
+        // for as long as the OOB MCA bank status stays valid. Report it once:
+        // no CPER, PPR JSON or decode-service request for a replay.
+        if (!filterReportedMcaRecords(sectionCount, p0Inst.number_of_inst,
+                                      reqType))
+        {
+            delete[] mcaPtr->SectionDescriptor;
+            mcaPtr->SectionDescriptor = nullptr;
+            delete[] mcaPtr->McaErrorInfo;
+            mcaPtr->McaErrorInfo = nullptr;
+            delete[] checkInfo;
+            delete[] severity;
+            return;
         }
 
         amd::ras::util::cper::calculateSeverity(
@@ -940,30 +1142,32 @@ void Manager::harvestRuntimeErrors(uint8_t errorPollingType,
         amd::ras::util::cper::dumpErrorDescriptor(
             mcaPtr, sectionCount, runtimeMcaErr, severity, progId);
 
-        // Generate RTPPR / BTPPR JSON files from the in-memory MCA register
+        // Generate RTPPR / BTPPR JSON files from the in-memory MCA register,
+        // one file of each kind for the whole record
+        std::vector<amd::ras::util::ppr::PprSectionRange> pprRanges;
         if (p0Inst.number_of_inst != 0)
         {
-            amd::ras::util::ppr::generatePprJsonFiles(
-                mcaPtr, 0, p0Inst.number_of_inst,
-                static_cast<uint8_t>(socIndex[0]), errCount, node, false);
+            pprRanges.push_back({0, p0Inst.number_of_inst,
+                                 static_cast<uint8_t>(socIndex[0])});
         }
         if (p1Inst.number_of_inst != 0)
         {
-            amd::ras::util::ppr::generatePprJsonFiles(
-                mcaPtr,
-                static_cast<uint16_t>(sectionCount - p1Inst.number_of_inst),
-                p1Inst.number_of_inst,
-                static_cast<uint8_t>(socIndex[1]), errCount, node, false);
+            pprRanges.push_back(
+                {static_cast<uint16_t>(sectionCount - p1Inst.number_of_inst),
+                 p1Inst.number_of_inst, static_cast<uint8_t>(socIndex[1])});
         }
+        amd::ras::util::ppr::generatePprJsonFiles(mcaPtr, pprRanges, errCount,
+                                                  node, false);
 
         auto cperFilePath = amd::ras::util::cper::createFile(
             mcaPtr, runtimeMcaErr, sectionCount, errCount, node);
 
-        // Correctable-only records stay on the BMC; they are not sent to
-        // decode-service so no Redfish event is generated for them.
+        // Only uncorrected (fatal / non-fatal) records are sent to
+        // decode-service; corrected and informational records stay on the
+        // BMC, so no Redfish event is generated for them.
         if (!cperFilePath.empty())
         {
-            if (highestSeverity != amd::ras::util::cper::sevNonFatalCorrected)
+            if (amd::ras::util::cper::isUncorrected(highestSeverity))
             {
                 amd::ras::util::decode_service::submitCperForProcessing(
                     *conn, cperFilePath, static_cast<uint8_t>(socIndex[0]));
@@ -971,7 +1175,7 @@ void Manager::harvestRuntimeErrors(uint8_t errorPollingType,
             else
             {
                 lg2::debug("Skipping decode-service submission for "
-                           "correctable-only CPER: {FILE}",
+                           "corrected/informational CPER: {FILE}",
                            "FILE", cperFilePath);
             }
         }
@@ -1008,18 +1212,18 @@ void Manager::harvestRuntimeErrors(uint8_t errorPollingType,
             dumpProcErrorSection(dramPtr, 0, p0Inst, dramCeccErr, sectionStart,
                                  severity, checkInfo);
             amd::ras::util::cper::dumpProcErrorInfoSection(
-                dramPtr, p0Inst.number_of_inst, checkInfo, sectionStart,
-                cpuCount, cpuId);
+                dramPtr, p0Inst.number_of_inst, checkInfo, sectionStart, 0,
+                cpuId);
         }
         if (p1Inst.number_of_inst != 0)
         {
             sectionStart = sectionCount - p1Inst.number_of_inst;
 
-            dumpProcErrorSection(mcaPtr, 1, p1Inst, dramCeccErr, sectionStart,
+            dumpProcErrorSection(dramPtr, 1, p1Inst, dramCeccErr, sectionStart,
                                  severity, checkInfo);
             amd::ras::util::cper::dumpProcErrorInfoSection(
-                mcaPtr, p1Inst.number_of_inst, checkInfo, sectionStart,
-                cpuCount, cpuId);
+                dramPtr, p1Inst.number_of_inst, checkInfo, sectionStart, 1,
+                cpuId);
         }
 
         amd::ras::util::cper::calculateSeverity(
@@ -1031,30 +1235,33 @@ void Manager::harvestRuntimeErrors(uint8_t errorPollingType,
         amd::ras::util::cper::dumpErrorDescriptor(
             dramPtr, sectionCount, runtimeDramErr, severity, progId);
 
-        // Generate RTPPR / BTPPR JSON files from the in-memory DRAM CECC
+        // Generate RTPPR / BTPPR JSON files from the in-memory DRAM CECC,
+        // one file of each kind for the whole record. Every counter instance
+        // carries the same MCA data, so the instances map to one repair.
+        std::vector<amd::ras::util::ppr::PprSectionRange> pprRanges;
         if (p0Inst.number_of_inst != 0)
         {
-            amd::ras::util::ppr::generatePprJsonFiles(
-                dramPtr, 0, p0Inst.number_of_inst,
-                static_cast<uint8_t>(socIndex[0]), errCount, node, true);
+            pprRanges.push_back({0, p0Inst.number_of_inst,
+                                 static_cast<uint8_t>(socIndex[0])});
         }
         if (p1Inst.number_of_inst != 0)
         {
-            amd::ras::util::ppr::generatePprJsonFiles(
-                dramPtr,
-                static_cast<uint16_t>(sectionCount - p1Inst.number_of_inst),
-                p1Inst.number_of_inst,
-                static_cast<uint8_t>(socIndex[1]), errCount, node, true);
+            pprRanges.push_back(
+                {static_cast<uint16_t>(sectionCount - p1Inst.number_of_inst),
+                 p1Inst.number_of_inst, static_cast<uint8_t>(socIndex[1])});
         }
+        amd::ras::util::ppr::generatePprJsonFiles(dramPtr, pprRanges, errCount,
+                                                  node, true);
 
         auto cperFilePath = amd::ras::util::cper::createFile(
             dramPtr, runtimeDramErr, sectionCount, errCount, node);
 
-        // Correctable-only records stay on the BMC; they are not sent to
-        // decode-service so no Redfish event is generated for them.
+        // Only uncorrected (fatal / non-fatal) records are sent to
+        // decode-service; corrected and informational records stay on the
+        // BMC, so no Redfish event is generated for them.
         if (!cperFilePath.empty())
         {
-            if (highestSeverity != amd::ras::util::cper::sevNonFatalCorrected)
+            if (amd::ras::util::cper::isUncorrected(highestSeverity))
             {
                 amd::ras::util::decode_service::submitCperForProcessing(
                     *conn, cperFilePath, static_cast<uint8_t>(socIndex[0]));
@@ -1062,7 +1269,7 @@ void Manager::harvestRuntimeErrors(uint8_t errorPollingType,
             else
             {
                 lg2::debug("Skipping decode-service submission for "
-                           "correctable-only CPER: {FILE}",
+                           "corrected/informational CPER: {FILE}",
                            "FILE", cperFilePath);
             }
         }
@@ -1096,15 +1303,15 @@ void Manager::harvestRuntimeErrors(uint8_t errorPollingType,
 
         if (p0Inst.number_of_inst != 0)
         {
-            dumpProcErrorSection(pciePtr, 0, p0Inst, pcieErr, sectionStart,
-                                 severity, checkInfo);
+            dumpProcErrorSection(pciePtr, socIndex[0], p0Inst, pcieErr,
+                                 sectionStart, severity, checkInfo);
         }
         if (p1Inst.number_of_inst != 0)
         {
             sectionStart = sectionCount - p1Inst.number_of_inst;
 
-            dumpProcErrorSection(pciePtr, 0, p1Inst, pcieErr, sectionStart,
-                                 severity, checkInfo);
+            dumpProcErrorSection(pciePtr, socIndex[1], p1Inst, pcieErr,
+                                 sectionStart, severity, checkInfo);
         }
 
         amd::ras::util::cper::calculateSeverity(
@@ -1119,11 +1326,12 @@ void Manager::harvestRuntimeErrors(uint8_t errorPollingType,
         auto cperFilePath = amd::ras::util::cper::createFile(
             pciePtr, runtimePcieErr, sectionCount, errCount, node);
 
-        // Correctable-only records stay on the BMC; they are not sent to
-        // decode-service so no Redfish event is generated for them.
+        // Only uncorrected (fatal / non-fatal) records are sent to
+        // decode-service; corrected and informational records stay on the
+        // BMC, so no Redfish event is generated for them.
         if (!cperFilePath.empty())
         {
-            if (highestSeverity != amd::ras::util::cper::sevNonFatalCorrected)
+            if (amd::ras::util::cper::isUncorrected(highestSeverity))
             {
                 amd::ras::util::decode_service::submitCperForProcessing(
                     *conn, cperFilePath, static_cast<uint8_t>(socIndex[0]));
@@ -1131,7 +1339,7 @@ void Manager::harvestRuntimeErrors(uint8_t errorPollingType,
             else
             {
                 lg2::debug("Skipping decode-service submission for "
-                           "correctable-only CPER: {FILE}",
+                           "corrected/informational CPER: {FILE}",
                            "FILE", cperFilePath);
             }
         }
@@ -1203,6 +1411,17 @@ void Manager::runTimeErrorInfoCheck(uint8_t errType, uint8_t reqType)
             runTimeErrValidityCheck(socIndex[1], rt_err_category, &p1_inst);
     }
 
+    if ((errType == mcaErr) && (reqType == pollingMode) &&
+        (p0_ret == OOB_SUCCESS) && (p0_inst.number_of_inst == 0) &&
+        ((cpuCount != 2) ||
+         ((p1_ret == OOB_SUCCESS) && (p1_inst.number_of_inst == 0))))
+    {
+        // No runtime MCA record is valid any more. A record seen again
+        // later is a new error and must be reported.
+        std::unique_lock lock(mcaErrorHarvestMtx);
+        reportedMcaRecords.clear();
+    }
+
     if (((p0_ret == OOB_SUCCESS) && (p0_inst.number_of_inst > 0)) ||
         ((p1_ret == OOB_SUCCESS) && (p1_inst.number_of_inst > 0)))
     {
@@ -1212,7 +1431,7 @@ void Manager::runTimeErrorInfoCheck(uint8_t errType, uint8_t reqType)
             {
                 mcaPtr = std::make_shared<McaRuntimeCperRecord>();
             }
-            harvestRuntimeErrors(errType, p0_inst, p1_inst);
+            harvestRuntimeErrors(errType, p0_inst, p1_inst, reqType);
         }
         else if (errType == dramCeccErr)
         {
@@ -1233,7 +1452,7 @@ void Manager::runTimeErrorInfoCheck(uint8_t errType, uint8_t reqType)
                 {
                     dramPtr = std::make_shared<McaRuntimeCperRecord>();
                 }
-                harvestRuntimeErrors(errType, p0_inst, p1_inst);
+                harvestRuntimeErrors(errType, p0_inst, p1_inst, reqType);
             }
         }
         else if (errType == pcieErr)
@@ -1242,7 +1461,7 @@ void Manager::runTimeErrorInfoCheck(uint8_t errType, uint8_t reqType)
             {
                 pciePtr = std::make_shared<PcieRuntimeCperRecord>();
             }
-            harvestRuntimeErrors(errType, p0_inst, p1_inst);
+            harvestRuntimeErrors(errType, p0_inst, p1_inst, reqType);
         }
     }
 }
@@ -1567,20 +1786,41 @@ void Manager::harvestMcaDataBanks(uint8_t socNum,
 
     uint16_t blockInstances = errorCheck.df_block_instances;
 
+    if ((blockInstances > maxMcaBanks) || (maxOffset32 > maxMcaWords))
+    {
+        lg2::error("Socket {SOCKET}: MCA bank count {NUMBANKS} or length "
+                   "{MAX_OFFSET} words out of range. Not harvesting MCA banks",
+                   "SOCKET", socNum, "NUMBANKS", blockInstances, "MAX_OFFSET",
+                   maxOffset32);
+        blockInstances = 0;
+        maxOffset32 = 0;
+    }
+
     lg2::info("Number of Valid MCA bank: {NUMBANKS}", "NUMBANKS",
               blockInstances);
     lg2::info("Number of 32 Bit Words:{MAX_OFFSET}", "MAX_OFFSET", maxOffset32);
 
-    while (n < errorCheck.df_block_instances)
+    // Set once a word has used all its retries: the mailbox is not answering,
+    // so the rest of the record is marked invalid without more reads.
+    bool mailboxFailed = false;
+
+    while (n < blockInstances)
     {
         for (uint32_t offset = 0; offset < maxOffset32; offset++)
         {
+            if (mailboxFailed == true)
+            {
+                rcd->ErrorRecord[socNum].CrashDumpData[n].McaData[offset] =
+                    badData;
+                continue;
+            }
+
             memset(&buffer, 0, sizeof(buffer));
             memset(&dfError, 0, sizeof(dfError));
             /* Offset */
             dfError.input[0] = offset * 4;
             /* DF block ID */
-            dfError.input[1] = 32;
+            dfError.input[1] = mcaDebugLogId;
             /* DF block ID instance */
             dfError.input[2] = n;
 
@@ -1588,14 +1828,19 @@ void Manager::harvestMcaDataBanks(uint8_t socNum,
 
             if (ret != OOB_SUCCESS)
             {
-                while (*apmlRetryCount > 0)
+                // Retry budget is per 32-bit word, and the first word that
+                // uses it up ends the reads for this record. Decrementing the
+                // shared config value left later words with no retry at all.
+                int64_t retriesLeft = *apmlRetryCount;
+
+                while (retriesLeft > 0)
                 {
                     memset(&buffer, 0, sizeof(buffer));
                     memset(&dfError, 0, sizeof(dfError));
                     /* Offset */
                     dfError.input[0] = offset * 4;
                     /* DF block ID */
-                    dfError.input[1] = 32;
+                    dfError.input[1] = mcaDebugLogId;
                     /* DF block ID instance */
                     dfError.input[2] = n;
 
@@ -1605,17 +1850,21 @@ void Manager::harvestMcaDataBanks(uint8_t socNum,
                     {
                         break;
                     }
-                    (*apmlRetryCount)--;
+                    retriesLeft--;
                     sleep(1);
                 }
                 if (ret != OOB_SUCCESS)
                 {
                     lg2::error("Socket {SOCKET} : Failed to get MCA bank data "
-                               "from Bank:{N}, Offset:{OFFSET}",
+                               "from Bank:{N}, Offset:{OFFSET}, Err:{ERR}",
                                "SOCKET", socNum, "N", n, "OFFSET", lg2::hex,
-                               offset);
+                               offset, "ERR", ret);
+                    lg2::error("Socket {SOCKET} : Marking the remaining MCA "
+                               "bank data invalid",
+                               "SOCKET", socNum);
                     rcd->ErrorRecord[socNum].CrashDumpData[n].McaData[offset] =
                         badData; // Write BAADDA7A pattern on error
+                    mailboxFailed = true;
                     continue;
                 }
 
@@ -1714,47 +1963,41 @@ bool Manager::harvestMcaValidityCheck(uint8_t info,
                                       struct ras_df_err_chk* errorCheck)
 {
     oob_status_t ret = OOB_MAILBOX_CMD_UNKNOWN;
-    uint16_t retries = 0;
-    bool mcaValidityCheck = true;
-    uint8_t mcaDebugLogId = 32;
 
     amd::ras::config::Manager::AttributeValue apmlRetry =
         configMgr.getAttribute("ApmlRetries");
     int64_t* apmlRetryCount = std::get_if<int64_t>(&apmlRetry);
+    int64_t attempts = (apmlRetryCount != nullptr) ? *apmlRetryCount + 1 : 1;
 
-    while (ret != OOB_SUCCESS)
+    for (int64_t retries = 1; retries <= attempts; retries++)
     {
-        retries++;
+        // read_ras_df_err_validity_check() only writes errorCheck on
+        // success. Clear it so a failed read never leaves a stale or
+        // uninitialised bank count behind.
+        *errorCheck = {};
 
         ret = read_ras_df_err_validity_check(info, mcaDebugLogId, errorCheck);
 
-        if (retries > *apmlRetryCount)
+        if ((ret == OOB_SUCCESS) && (errorCheck->df_block_instances != 0) &&
+            (errorCheck->df_block_instances <= maxMcaBanks))
         {
-            lg2::error(
-                "Socket {SOCK}: Failed to get MCA debug log ID with valid status",
-                "SOCK", info);
-            break;
+            return true;
         }
 
-        if ((errorCheck->df_block_instances == 0) ||
-            (errorCheck->df_block_instances > 32))
-        {
-            lg2::error("Socket {SOCKET}: Invalid MCA bank validity status. "
-                       "Retry Count: {RETRY_COUNT}",
-                       "SOCKET", info, "RETRY_COUNT", retries);
-            ret = OOB_MAILBOX_CMD_UNKNOWN;
-            sleep(1);
-            continue;
-        }
+        lg2::error("Socket {SOCKET}: Invalid MCA bank validity status. "
+                   "Retry Count: {RETRY_COUNT}, Err: {ERR}, Banks: {NUMBANKS}",
+                   "SOCKET", info, "RETRY_COUNT", retries, "ERR", ret,
+                   "NUMBANKS",
+                   static_cast<uint16_t>(errorCheck->df_block_instances));
+        sleep(1);
     }
 
-    if ((errorCheck->df_block_instances <= 0) ||
-        (errorCheck->df_block_instances > 32))
-    {
-        mcaValidityCheck = false;
-    }
+    lg2::error("Socket {SOCK}: Failed to get MCA debug log ID with valid status",
+               "SOCK", info);
 
-    return mcaValidityCheck;
+    *errorCheck = {};
+
+    return false;
 }
 
 bool Manager::checkIfCPUAlertsProcessed()
@@ -1780,9 +2023,9 @@ bool Manager::checkIfCPUAlertsProcessed()
 bool Manager::decodeInterrupt(uint8_t socNum)
 {
     std::unique_lock lock(harvestMutex);
-    struct ras_df_err_chk errorCheck;
+    struct ras_df_err_chk errorCheck = {};
     uint8_t buf;
-    bool fchHangError = false;
+    bool resetHangError = false;
     bool resetReady = false;
     bool runtimeError = false;
     bool nonMcaShutdownError = false;
@@ -1790,8 +2033,14 @@ bool Manager::decodeInterrupt(uint8_t socNum)
 
     if (cfErrorReceived)
     {
-        lg2::info("Control fabric error latched, ignoring alert for SOC {SOC}",
-                  "SOC", socNum);
+        // The alert keeps firing while the error is latched: log it once
+        if (cfLatchLogged == false)
+        {
+            lg2::info(
+                "Control fabric error latched, ignoring alert for SOC {SOC}",
+                "SOC", socNum);
+            cfLatchLogged = true;
+        }
         return true;
     }
 
@@ -1868,6 +2117,10 @@ bool Manager::decodeInterrupt(uint8_t socNum)
 
             if (buf & cfError)
             {
+                // A pending 6Ah retry must not change the reset delay of the
+                // syncflood in progress (AIFS may have stopped its counter)
+                fatalDelayRetryTimer.cancel();
+
                 if (buf & sysMgmtCtrlErr)
                 {
                     /*if RasStatus[reset_ctrl_err] is set in any of the
@@ -1887,18 +2140,35 @@ bool Manager::decodeInterrupt(uint8_t socNum)
                 }
                 else if (buf & resetHangErr)
                 {
-                    lg2::info(
-                        "Socket {SOC}: System hang while resetting in syncflood. "
-                        "Manual immediate reset suggested.",
-                        "SOC", socNum);
+                    // As integ_sp8 (handleFchError): report the hang on
+                    // Redfish and leave the reset to the operator. Also
+                    // harvest and submit the Break Event CPER, as for a
+                    // control fabric error, so the hang has a record; the
+                    // recovery action stays skipped, whatever
+                    // SystemRecoveryMode is.
+                    const std::string rasErrMsg =
+                        "System hang while resetting in syncflood. "
+                        "Suggested next step is to do an additional manual "
+                        "immediate reset";
+                    lg2::error("Socket {SOC}: {MSG}", "SOC", socNum, "MSG",
+                               rasErrMsg);
+                    amd::ras::util::postRedfishEvent(
+                        "OpenBMC.0.1.CPUError", rasErrMsg,
+                        "xyz.openbmc_project.Logging.Entry.Level.Critical");
 
-                    fchHangError = true;
+                    harvestBreakEvent(socNum);
+                    cpuAlertProcessed.assign(cpuCount, true);
+                    resetHangError = true;
                 }
             }
             else
             {
                 if (buf & fatalError)
                 {
+                    // A pending 6Ah retry must not change the reset delay of
+                    // the syncflood in progress
+                    fatalDelayRetryTimer.cancel();
+
                     if (buf & shutdownError)
                     {
                         lg2::info(
@@ -1920,8 +2190,13 @@ bool Manager::decodeInterrupt(uint8_t socNum)
 
                     if (false == harvestMcaValidityCheck(socNum, &errorCheck))
                     {
-                        lg2::info(
-                            "No valid mca banks found. Harvesting additional debug log ID dumps");
+                        // Never harvest with a bank count the processor did
+                        // not report: a failed 5Bh leaves errorCheck
+                        // untouched, so clear it and build a 0-bank record.
+                        errorCheck = {};
+                        lg2::error(
+                            "Socket {SOC}: No valid MCA bank reported over APML. Harvesting additional debug log ID dumps only",
+                            "SOC", socNum);
                     }
                     harvestMcaDataBanks(socNum, errorCheck);
                 }
@@ -1976,8 +2251,7 @@ bool Manager::decodeInterrupt(uint8_t socNum)
             // implementation of SMU?
             writeOobRegister(socNum, 0x4C, buf);
 
-            if (fchHangError == true || runtimeError == true ||
-                nonMcaShutdownError == true)
+            if (runtimeError == true || nonMcaShutdownError == true)
             {
                 return true;
             }
@@ -1997,7 +2271,9 @@ bool Manager::decodeInterrupt(uint8_t socNum)
                         *conn, cperFilePath, socNum);
                 }
 
-                bool recoveryAction = true;
+                // A reset hang is recorded, not recovered: the BMC never
+                // resets for it (as before), the operator does.
+                bool recoveryAction = (resetHangError == false);
 
                 amd::ras::config::Manager::AttributeValue aifsArmed =
                     configMgr.getAttribute("AifsArmed");
@@ -2237,13 +2513,17 @@ oob_status_t Manager::setMcaErrThreshold()
 
         memset(&oob_config, 0, sizeof(oob_config));
 
-        getOobRegisters(&oob_config);
+        ret = getOobRegisters(&oob_config);
 
         /* Core MCA Error Reporting Enable */
         oob_config.core_mca_err_reporting_en = 1;
         oob_config.mca_oob_misc0_ec_enable = 1;
 
-        ret = setRasOobConfig(oob_config);
+        // Never write back fields that could not be read
+        if (ret == OOB_SUCCESS)
+        {
+            ret = setRasOobConfig(oob_config);
+        }
 
         if (ret == OOB_SUCCESS)
         {
@@ -2286,13 +2566,17 @@ oob_status_t Manager::setMcaErrThreshold()
 
             memset(&oob_config, 0, sizeof(oob_config));
 
-            getOobRegisters(&oob_config);
+            ret = getOobRegisters(&oob_config);
 
             /* Core MCA Error Reporting Enable */
             oob_config.core_mca_err_reporting_en = 1;
             oob_config.mca_oob_misc0_ec_enable = 1;
 
-            ret = setRasOobConfig(oob_config);
+            // Never write back fields that could not be read
+            if (ret == OOB_SUCCESS)
+            {
+                ret = setRasOobConfig(oob_config);
+            }
 
             if (ret == OOB_SUCCESS)
             {
@@ -2322,7 +2606,7 @@ oob_status_t Manager::setMcaErrThreshold()
 
         memset(&oob_config, 0, sizeof(oob_config));
 
-        getOobRegisters(&oob_config);
+        ret = getOobRegisters(&oob_config);
 
         amd::ras::config::Manager::AttributeValue dramCeccOobEcModeVal =
             configMgr.getAttribute("DramCeccOobEcMode");
@@ -2340,7 +2624,11 @@ oob_status_t Manager::setMcaErrThreshold()
             static_cast<uint8_t>(*dramCeccLeakRate);
         oob_config.mca_oob_misc0_ec_enable = 1;
 
-        ret = setRasOobConfig(oob_config);
+        // Never write back fields that could not be read
+        if (ret == OOB_SUCCESS)
+        {
+            ret = setRasOobConfig(oob_config);
+        }
 
         if (ret == OOB_SUCCESS)
         {
@@ -2427,7 +2715,7 @@ oob_status_t Manager::getRasOobConfig(struct oob_config_d_in* oob_config)
     else
     {
         oob_config->core_mca_err_reporting_en =
-            (dataOut >> PCIE_ERR_REPORT_EN & 1);
+            (dataOut >> MCA_ERR_REPORT_EN & 1);
         oob_config->dram_cecc_oob_ec_mode =
             (dataOut >> DRAM_CECC_OOB_EC_MODE & TRIBBLE_BITS);
         oob_config->dram_cecc_leak_rate =
@@ -2508,7 +2796,14 @@ oob_status_t Manager::setPcieOobRegisters()
     struct oob_config_d_in oob_config;
 
     memset(&oob_config, 0, sizeof(oob_config));
-    getRasOobConfig(&oob_config);
+    ret = getRasOobConfig(&oob_config);
+
+    // Never write back fields that could not be read: the DRAM CECC mode,
+    // leak rate and MISC0 enable would be written as 0
+    if (ret != OOB_SUCCESS)
+    {
+        return ret;
+    }
 
     oob_config.pcie_err_reporting_en = 1;
     oob_config.core_mca_err_reporting_en = 1;
@@ -2553,8 +2848,16 @@ oob_status_t Manager::setRasErrThreshold(struct run_time_threshold th)
     return ret;
 }
 
-void Manager::setFatalHarvestDelay()
+void Manager::setFatalHarvestDelay(bool isRetry)
 {
+    if (isRetry == false)
+    {
+        // A fresh request (service start, host state change, BIOS post
+        // complete) gets a full retry budget.
+        fatalDelayRetryTimer.cancel();
+        fatalDelayRetryCount = 0;
+    }
+
     amd::ras::config::Manager::AttributeValue fatalDelayEnVal =
         configMgr.getAttribute("FatalHarvestDelayEn");
     bool* fatalHarvestDelayEn = std::get_if<bool>(&fatalDelayEnVal);
@@ -2589,20 +2892,70 @@ void Manager::setFatalHarvestDelay()
     oob_status_t ret = override_delay_reset_on_sync_flood(
         socIndex[0], delayDataIn, &ackResp);
 
+    if ((ret == OOB_SUCCESS) && (ackResp == false))
+    {
+        // The CPU refused the override (it allows a limited number per boot).
+        // A NACK does not change on retry, so do not retry it.
+        lg2::error("Fatal harvest delay override ({MINS} mins) not "
+                   "acknowledged by the CPU. The CPU resets with its default "
+                   "delay after a syncflood",
+                   "MINS",
+                   static_cast<uint32_t>(delayDataIn.delay_val_override));
+        fatalDelayRetryTimer.cancel();
+        fatalDelayRetryCount = 0;
+        return;
+    }
+
     if (ret != OOB_SUCCESS)
     {
         lg2::error(
-            "Failed to set fatal harvest delay override ({MINS} mins): {ERR}",
+            "Failed to set fatal harvest delay override ({MINS} mins): {ERR}, "
+            "Ack: {ACK}, Attempt: {ATTEMPT}",
             "MINS", static_cast<uint32_t>(delayDataIn.delay_val_override),
-            "ERR", ret);
+            "ERR", ret, "ACK", static_cast<int>(ackResp), "ATTEMPT",
+            fatalDelayRetryCount + 1);
+
+        // PMFW can abort 6Ah (OOB_MAILBOX_CMD_ABORTED) right after POST or
+        // while the host changes state. Retry later from the io loop instead
+        // of blocking here.
+        if (fatalDelayRetryCount < fatalDelayRetryMax)
+        {
+            fatalDelayRetryCount++;
+            fatalDelayRetryTimer.expires_after(std::chrono::seconds(
+                (fatalDelayRetryCount <= fatalDelayFastRetries)
+                    ? fatalDelayFastRetrySecs
+                    : fatalDelaySlowRetrySecs));
+            fatalDelayRetryTimer.async_wait(
+                [this](const boost::system::error_code& ec) {
+                    if (ec)
+                    {
+                        return;
+                    }
+                    if ((apmlInitialized == false) || cfErrorReceived)
+                    {
+                        return;
+                    }
+                    setFatalHarvestDelay(true);
+                });
+        }
+        else
+        {
+            lg2::error("Fatal harvest delay override not set after {ATTEMPT} "
+                       "attempts. The CPU resets with its default delay after "
+                       "a syncflood",
+                       "ATTEMPT", fatalDelayRetryCount + 1);
+        }
+        return;
     }
-    else
-    {
-        lg2::info(
-            "Fatal harvest delay override set to {MINS} mins. "
-            "CPU will wait before resetting after syncflood.",
-            "MINS", static_cast<uint32_t>(delayDataIn.delay_val_override));
-    }
+
+    lg2::info("Fatal harvest delay override set to {MINS} mins. "
+              "CPU will wait before resetting after syncflood. Attempt: "
+              "{ATTEMPT}",
+              "MINS", static_cast<uint32_t>(delayDataIn.delay_val_override),
+              "ATTEMPT", fatalDelayRetryCount + 1);
+
+    fatalDelayRetryTimer.cancel();
+    fatalDelayRetryCount = 0;
 }
 
 oob_status_t Manager::setPcieErrThreshold()
@@ -2647,7 +3000,7 @@ void Manager::dumpProcErrorSection(
     struct run_time_err_d_in dataIn;
     uint32_t dataOut = 0;
     uint64_t mcaStatusRegister = 0;
-    uint32_t rootErrStatus = 0;
+    uint32_t oobAerHeader = 0;
     uint32_t offset, baseOffset;
     oob_status_t ret;
 
@@ -2692,10 +3045,18 @@ void Manager::dumpProcErrorSection(
         }
 
         uint32_t dumpIndex = 0;
+        // Never write past DumpData[] / PcieData[] of this section
+        const uint32_t dumpCapacity = ProcPtr ? length32 : length91;
 
-        for (offset = baseOffset; offset < inst.number_bytes;
+        for (offset = baseOffset;
+             (offset < inst.number_bytes) && (offset <= maxRtErrOffset);
              offset = offset + 4)
         {
+            if (dumpIndex >= dumpCapacity)
+            {
+                break;
+            }
+
             memset(&dataIn, 0, sizeof(dataIn));
             memset(&dataOut, 0, sizeof(dataOut));
             dataIn.offset = offset;
@@ -2780,13 +3141,13 @@ void Manager::dumpProcErrorSection(
                 if (dumpIndex == index28)
                 {
                     PciePtr->PcieErrorData[section].PcieData[dumpIndex] =
-                        rootErrStatus;
+                        oobAerHeader;
                     dumpIndex++;
                 }
 
                 if (dataIn.offset == 0)
                 {
-                    rootErrStatus = dataOut;
+                    oobAerHeader = dataOut;
                     continue;
                 }
                 else
@@ -2801,13 +3162,13 @@ void Manager::dumpProcErrorSection(
 
         if ((category == 0) || (category == 1))
         {
-            memcpy(ProcPtr->SectionDescriptor[socNum].FruString + offLo1,
+            memcpy(ProcPtr->SectionDescriptor[section].FruString + offLo1,
                    &mcaPspSynd1Lo, copySize);
-            memcpy(ProcPtr->SectionDescriptor[socNum].FruString + offHi1,
+            memcpy(ProcPtr->SectionDescriptor[section].FruString + offHi1,
                    &mcaPspSynd1Hi, copySize);
-            memcpy(ProcPtr->SectionDescriptor[socNum].FruString + offLo2,
+            memcpy(ProcPtr->SectionDescriptor[section].FruString + offLo2,
                    &mcaPspSynd2Lo, copySize);
-            memcpy(ProcPtr->SectionDescriptor[socNum].FruString + offHi2,
+            memcpy(ProcPtr->SectionDescriptor[section].FruString + offHi2,
                    &mcaPspSynd2Hi, copySize);
 
             CheckInfo[section] = 0;
@@ -2815,6 +3176,9 @@ void Manager::dumpProcErrorSection(
             CheckInfo[section] |= ((mcaStatusRegister >> 61) & 1ULL) << 20;
             CheckInfo[section] |= ((mcaStatusRegister >> 62) & 1ULL) << 23;
             CheckInfo[section] |= (5ULL << 16);
+            // MS Check ValidFields[15:0]: ErrorType, ProcessorContextCorrupt,
+            // Uncorrected and Overflow carry valid information
+            CheckInfo[section] |= msCheckValidBits;
 
             if (((mcaStatusRegister & (1ULL << 61)) == 0) &&
                 ((mcaStatusRegister & (1ULL << 44)) == 0))
@@ -2831,7 +3195,17 @@ void Manager::dumpProcErrorSection(
         }
         else if (category == 2) // PCIE error
         {
-            Severity[section] = rootErrStatus & 0xFF;
+            // Classify from the AER registers of the record. The firmware
+            // severity in the OOB AER header follows Root Error Status, which
+            // does not record an ERR_FATAL/ERR_NONFATAL that DPC contained.
+            uint32_t aer[amd::ras::util::cper::aerDwords];
+            std::memcpy(aer,
+                        reinterpret_cast<const uint8_t*>(
+                            PciePtr->PcieErrorData + section) +
+                            (pcieAerIndex * sizeof(uint32_t)),
+                        sizeof(aer));
+            Severity[section] =
+                amd::ras::util::cper::pcieErrorSeverity(aer, oobAerHeader);
         }
         n++;
         section++;

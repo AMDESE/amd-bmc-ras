@@ -78,7 +78,7 @@ void Manager::getCpuSocketInfo()
     std::memset(uCode.get(), 0, cpuCount * sizeof(uint32_t));
 
     ppin = std::make_unique<uint64_t[]>(cpuCount);
-    std::memset(uCode.get(), 0, cpuCount * sizeof(uint64_t));
+    std::memset(ppin.get(), 0, cpuCount * sizeof(uint64_t));
 
     inventoryPath = std::make_unique<std::string[]>(cpuCount);
 

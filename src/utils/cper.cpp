@@ -7,6 +7,7 @@
 #include <phosphor-logging/lg2.hpp>
 #include <phosphor-logging/log.hpp>
 
+#include <initializer_list>
 #include <regex>
 
 namespace amd
@@ -30,6 +31,14 @@ constexpr size_t nineteen = 19;
 constexpr uint16_t hundred = 100;
 constexpr uint16_t value256 = 0x100;
 constexpr size_t maxCperCount = 10;
+
+// IA32/X64 Processor Error Section ValidFields (UEFI N.2.4.2)
+constexpr uint64_t procErrApicIdValid = 0x1;
+constexpr uint64_t procErrCpuIdValid = 0x2;
+constexpr uint64_t procErrInfoNum = 1;
+constexpr uint64_t procCtxInfoNum = 1;
+constexpr size_t procErrInfoNumShift = 2;
+constexpr size_t procCtxInfoNumShift = 8;
 
 EFI_GUID gEfiEventCreatorIdGuid = {
     0x61FA3FAC,
@@ -165,6 +174,19 @@ void createIndexFile(size_t& errCount, const std::string& node)
     }
 }
 
+/* CpuIdInfo is a 48-byte field that holds CPUID Fn0000_0001 EAX, EBX, ECX
+ * and EDX as four little-endian 64-bit values followed by 16 reserved bytes
+ * (UEFI N.2.4.2, EFI_IA32_X64_CPU_ID in libcper). */
+static void fillCpuIdInfo(EFI_IA32_X64_PROCESSOR_ERROR_RECORD& procError,
+                          const CpuId& id)
+{
+    const uint64_t regs[quadBit] = {id.eax, id.ebx, id.ecx, id.edx};
+
+    std::memset(procError.CpuIdInfo, 0, sizeof(procError.CpuIdInfo));
+    std::memcpy(procError.CpuIdInfo, regs, sizeof(regs));
+    procError.ApicId = ((id.ebx >> 24) & maxByte);
+}
+
 void dumpProcessorError(const std::shared_ptr<FatalCperRecord>& fatalPtr,
                         uint8_t socNum, const std::unique_ptr<CpuId[]>& cpuId,
                         std::vector<size_t>& socIndex, uint16_t numbanks)
@@ -180,14 +202,7 @@ void dumpProcessorError(const std::shared_ptr<FatalCperRecord>& fatalPtr,
               bits 8-13: Number of Processor Context Info structures present
               bits 14-63: RSVD*/
             fatalPtr->ErrorRecord[i].ProcError.ValidFields = tripleBit;
-            fatalPtr->ErrorRecord[i].ProcError.CpuIdInfo[0] = cpuId[i].eax;
-            fatalPtr->ErrorRecord[i].ProcError.CpuIdInfo[doubleBit] =
-                cpuId[i].ebx;
-            fatalPtr->ErrorRecord[i].ProcError.CpuIdInfo[quadBit] =
-                cpuId[i].ecx;
-            fatalPtr->ErrorRecord[i].ProcError.CpuIdInfo[hexBit] = cpuId[i].edx;
-            fatalPtr->ErrorRecord[i].ProcError.ApicId =
-                ((cpuId[i].ebx >> 24) & maxByte);
+            fillCpuIdInfo(fatalPtr->ErrorRecord[i].ProcError, cpuId[i]);
 
             if (numbanks != 0)
             {
@@ -198,34 +213,34 @@ void dumpProcessorError(const std::shared_ptr<FatalCperRecord>& fatalPtr,
 }
 
 void dumpProcErrorInfoSection(
-    const std::shared_ptr<McaRuntimeCperRecord>& procPtr, uint16_t sectionCount,
-    uint64_t* checkInfo, uint32_t sectionStart, uint8_t cpuCount,
+    const std::shared_ptr<McaRuntimeCperRecord>& procPtr, uint16_t instCount,
+    uint64_t* checkInfo, uint32_t sectionStart, uint8_t cpuIndex,
     const std::unique_ptr<CpuId[]>& cpuId)
 {
-    for (uint32_t i = sectionStart; i < sectionCount; i++)
+    for (uint32_t i = sectionStart; i < sectionStart + instCount; i++)
     {
+        /* Every runtime section carries exactly one Processor Error Info
+         * structure and one Processor Context Info structure (UEFI N.2.4.2.1):
+         * bit 0     : Local APIC ID valid
+         * bit 1     : CPUID info valid
+         * bits 7:2  : number of Processor Error Info structures
+         * bits 13:8 : number of Processor Context Info structures */
         procPtr->McaErrorInfo[i].ProcError.ValidFields =
-            0b11 | (sectionCount << doubleBit) | (sectionCount << hexBit);
+            procErrApicIdValid | procErrCpuIdValid |
+            (procErrInfoNum << procErrInfoNumShift) |
+            (procCtxInfoNum << procCtxInfoNumShift);
 
-        for (size_t rec = 0; rec < cpuCount; rec++)
-        {
-            procPtr->McaErrorInfo[i].ProcError.CpuIdInfo[0] = cpuId[rec].eax;
-            procPtr->McaErrorInfo[i].ProcError.CpuIdInfo[doubleBit] =
-                cpuId[rec].ebx;
-            procPtr->McaErrorInfo[i].ProcError.CpuIdInfo[quadBit] =
-                cpuId[rec].ecx;
-            procPtr->McaErrorInfo[i].ProcError.CpuIdInfo[hexBit] =
-                cpuId[rec].edx;
-            procPtr->McaErrorInfo[i].ProcError.ApicId =
-                ((cpuId[rec].ebx >> 24) & maxByte);
-        }
+        fillCpuIdInfo(procPtr->McaErrorInfo[i].ProcError, cpuId[cpuIndex]);
 
         memcpy(&procPtr->McaErrorInfo[i].ErrorInfo.ErrorType,
                &gEfiIa32x64ErrorTypeMsCheckGuid, sizeof(EFI_GUID));
         procPtr->McaErrorInfo[i].ErrorInfo.ValidFields = singleBit;
         procPtr->McaErrorInfo[i].ErrorInfo.CheckInfo.Data64 = checkInfo[i];
-        procPtr->McaErrorInfo[i].ContextInfo.RegisterType = singleBit;
-        procPtr->McaErrorInfo[i].ContextInfo.ArraySize = 32;
+        procPtr->McaErrorInfo[i].ContextInfo.RegisterType = singleBit; // MSR
+        /* Size in bytes of the register array that follows the context
+         * header: the whole MCA bank dump */
+        procPtr->McaErrorInfo[i].ContextInfo.ArraySize =
+            sizeof(procPtr->McaErrorInfo[i].DumpData);
     }
 }
 
@@ -288,39 +303,100 @@ bool checkSignatureIdMatch(std::map<std::string, std::string>* configSigIdList,
     return ret;
 }
 
+/* Rank of a CPER severity, higher is more severe:
+   Fatal > non-fatal uncorrected (recoverable) > corrected > informational */
+static int severityRank(uint32_t severity)
+{
+    switch (severity)
+    {
+        case sevFatal:
+            return 3;
+        case sevNonFatalUncorrected:
+            return 2;
+        case sevNonFatalCorrected:
+            return 1;
+        default:
+            return 0;
+    }
+}
+
 /*The function returns the highest severity out of all Section Severity for CPER
-  header Severity Order = Fatal > non-fatal uncorrected > corrected*/
+  header Severity Order = Fatal > non-fatal uncorrected > corrected >
+  informational*/
 bool calculateSeverity(uint32_t* severity, uint16_t sectionCount,
                        uint32_t* highestSeverity,
                        const std::string_view& errorType)
 {
     bool rc = true;
 
-    *highestSeverity = sevNonFatalCorrected;
+    *highestSeverity = sevInformational;
 
     for (size_t i = 0; i < sectionCount; i++)
     {
-        if (severity[i] == singleBit) // Fatal Severity
+        if ((severity[i] == sevFatal) && (errorType != runtimePcieErr))
         {
-            if (errorType == runtimePcieErr)
-            {
-                *highestSeverity = singleBit;
-                break;
-            }
-            else
-            {
-                lg2::error("Error Severity is fatal. This must be captured "
-                           "in Crashdump CPER, not runtime CPER");
-                rc = false;
-            }
+            lg2::error("Error Severity is fatal. This must be captured "
+                       "in Crashdump CPER, not runtime CPER");
+            rc = false;
+            continue;
         }
-        else if (severity[i] == sevNonFatalUncorrected)
+
+        if (severityRank(severity[i]) > severityRank(*highestSeverity))
         {
-            *highestSeverity = sevNonFatalUncorrected;
-            break;
+            *highestSeverity = severity[i];
         }
     }
     return rc;
+}
+
+bool isUncorrected(uint32_t severity)
+{
+    return (severity == sevFatal) || (severity == sevNonFatalUncorrected);
+}
+
+uint32_t pcieErrorSeverity(const uint32_t* aer, uint32_t oobAerHeader)
+{
+    // The harvest stores 0xBAADDA7A for a dword it could not read. Do not
+    // derive the severity from such a value (its bit 6 alone would read as a
+    // fatal error message received): use the firmware severity instead.
+    constexpr uint32_t aerReadFailed = 0xBAADDA7A;
+    for (size_t idx : {aerUncorrStatus, aerUncorrMask, aerUncorrSeverity,
+                       aerCorrStatus, aerCorrMask, aerRootErrStatus})
+    {
+        if (aer[idx] == aerReadFailed)
+        {
+            uint32_t fwSeverity = oobAerHeader & maxByte;
+            return (fwSeverity <= sevInformational) ? fwSeverity
+                                                    : sevInformational;
+        }
+    }
+
+    const uint32_t uncorrected =
+        aer[aerUncorrStatus] & ~aer[aerUncorrMask];
+    const uint32_t corrected = aer[aerCorrStatus] & ~aer[aerCorrMask];
+    const uint32_t rootStatus = aer[aerRootErrStatus];
+
+    if (uncorrected != 0)
+    {
+        return (uncorrected & aer[aerUncorrSeverity]) ? sevFatal
+                                                      : sevNonFatalUncorrected;
+    }
+    if (rootStatus & rootErrFatalMsgRcvd)
+    {
+        return sevFatal;
+    }
+    if (rootStatus & rootErrNonFatalMsgRcvd)
+    {
+        return sevNonFatalUncorrected;
+    }
+    if ((corrected != 0) || (rootStatus & rootErrCorRcvd))
+    {
+        return sevNonFatalCorrected;
+    }
+
+    // Nothing logged in AER: fall back to the firmware severity
+    uint32_t fwSeverity = oobAerHeader & maxByte;
+    return (fwSeverity <= sevInformational) ? fwSeverity : sevInformational;
 }
 
 template <typename PtrType>

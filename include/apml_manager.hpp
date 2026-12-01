@@ -12,6 +12,9 @@ extern "C"
 #include <gpiod.hpp>
 #include <sdbusplus/asio/connection.hpp>
 
+#include <map>
+#include <vector>
+
 namespace amd
 {
 namespace ras
@@ -78,6 +81,8 @@ class Manager : public amd::ras::Manager
     bool runtimeErrPollingSupported;
     /** @brief Latch for control fabric error; ignores alerts until reboot. */
     bool cfErrorReceived;
+    /** @brief The ignored alerts of the current latch have been logged. */
+    bool cfLatchLogged = false;
     std::vector<bool> cpuAlertProcessed;
     boost::asio::steady_timer* McaErrorPollingEvent;
     boost::asio::steady_timer* DramCeccErrorPollingEvent;
@@ -88,22 +93,37 @@ class Manager : public amd::ras::Manager
     std::mutex pcieErrorHarvestMtx;
     std::vector<gpiod::line> gpioLines;
     std::shared_ptr<sdbusplus::asio::connection> conn;
+    /** @brief Retries a rejected fatal harvest delay override. */
+    boost::asio::steady_timer fatalDelayRetryTimer;
+    int fatalDelayRetryCount;
 
     /**
      * @brief Requests GPIO events for hardware alert handling.
      *
-     * @details This function configures a GPIO line and stream descriptor to
-     * listen for events. It triggers the provided callback function upon event
-     * detection.
+     * @details This function requests both-edge events on a GPIO line and
+     * assigns the line's event file descriptor to the stream descriptor.
+     * armAlertWait() then waits for the events.
      *
      * @param[in] gpioPin The GPIO pin to monitor.
-     * @param[in] callback The function to call when an event is detected.
      * @param[in] line The GPIO line to use for event detection.
      * @param[in] stream The stream descriptor used to listen for events.
      */
-    void requestGPIOEvents(const std::string&, const std::function<void()>&,
-                           gpiod::line&,
+    void requestGPIOEvents(const std::string&, gpiod::line&,
                            boost::asio::posix::stream_descriptor&);
+
+    /**
+     * @brief Waits for the next event on an APML alert line.
+     *
+     * @details Calls alertEventHandler() when the line has an event. A wait
+     * that fails for a reason other than shutdown is armed again after one
+     * second, so alerts keep being handled.
+     *
+     *  @param[in] apmlAlertEvent - Stream descriptor for the APML alert event.
+     *  @param[in] alertLine - GPIO line for the alert.
+     *  @param[in] socket - Socket number associated with the alert.
+     */
+    void armAlertWait(boost::asio::posix::stream_descriptor&,
+                      const gpiod::line&, size_t);
 
     /**
      * @brief Handler for alert events.
@@ -212,9 +232,12 @@ class Manager : public amd::ras::Manager
      *
      *  @details Arms the CPU's DelayResetOnSyncflood counter with the configured
      *  value so the system waits before resetting after a fatal error, giving the
-     *  BMC time to collect MCA data
+     *  BMC time to collect MCA data. A rejected request is retried from the
+     *  io loop.
+     *
+     *  @param[in] isRetry - true when called by the retry timer.
      */
-    void setFatalHarvestDelay();
+    void setFatalHarvestDelay(bool isRetry = false);
 
     /** @brief Cancel runtime polling timers on control fabric error. */
     void deactivateRuntimeErrorPolling();
@@ -282,10 +305,39 @@ class Manager : public amd::ras::Manager
      * processor 0.
      * @param[in] p1Inst - Structure representing a valid RAS error instance for
      * processor 1.
+     * @param[in] reqType - Request type of the validity check that returned
+     * the instances (pollingMode or interruptMode).
      *
      */
     void harvestRuntimeErrors(uint8_t, struct ras_rt_valid_err_inst,
-                              struct ras_rt_valid_err_inst);
+                              struct ras_rt_valid_err_inst, uint8_t);
+
+    /** @brief Runtime MCA records already written to a CPER.
+     *
+     * @details Key: socket number followed by the 32 dwords of the MCA bank
+     * image read with GET_BMC_RAS_RUNTIME_ERR_INFO. Value: number of later
+     * polls that returned the same record and were not reported again.
+     * The polling-mode validity check keeps returning a record until PMFW
+     * clears the OOB bank status, so without this the same error would be
+     * written to a new CPER on every poll.
+     */
+    std::map<std::vector<uint32_t>, uint32_t> reportedMcaRecords;
+
+    /** @brief Decide whether a runtime MCA harvest is reported.
+     *
+     * @details Compares the bank image of every section in mcaPtr with the
+     * records already reported. A polling-mode harvest whose records were
+     * all reported before is not written to a CPER again. Interrupt-mode
+     * harvests are always reported. Must be called with mcaErrorHarvestMtx
+     * held.
+     *
+     * @param[in] sectionCount - Number of sections in mcaPtr.
+     * @param[in] p0Count - Number of sections that belong to processor 0.
+     * @param[in] reqType - Request type (pollingMode or interruptMode).
+     *
+     * @return true if a CPER must be created for this harvest.
+     */
+    bool filterReportedMcaRecords(uint16_t, uint16_t, uint8_t);
 
     /** @brief Check runtime error information.
      *
