@@ -686,11 +686,13 @@ void Manager::configure()
     {
         gpioEventDescriptors.emplace_back(io);
 
-        requestGPIOEvents(socketNames[i],
-                          std::bind(&ras::apml::Manager::alertEventHandler,
-                                    this, std::ref(gpioEventDescriptors[i]),
-                                    std::ref(gpioLines[i]), socIndex[i]),
-                          gpioLines[i], gpioEventDescriptors[i]);
+        requestGPIOEvents(socketNames[i], gpioLines[i],
+                          gpioEventDescriptors[i]);
+
+        if (gpioEventDescriptors[i].is_open())
+        {
+            armAlertWait(gpioEventDescriptors[i], gpioLines[i], socIndex[i]);
+        }
     }
 }
 
@@ -828,8 +830,7 @@ void Manager::clearSbrmiAlertMask(uint8_t socNum)
 }
 
 void Manager::requestGPIOEvents(
-    const std::string& name, const std::function<void()>& handler,
-    gpiod::line& gpioLine,
+    const std::string& name, gpiod::line& gpioLine,
     boost::asio::posix::stream_descriptor& gpioEventDescriptor)
 {
     try
@@ -854,26 +855,6 @@ void Manager::requestGPIOEvents(
 
         // Assign the file descriptor to gpioEventDescriptor
         gpioEventDescriptor.assign(gpioLineFd);
-
-        // Set up asynchronous wait for events
-        gpioEventDescriptor.async_wait(
-            boost::asio::posix::stream_descriptor::wait_read,
-            [&name, handler](const boost::system::error_code ec) {
-                if (ec)
-                {
-                    if (ec == boost::asio::error::operation_aborted)
-                    {
-                        lg2::debug(
-                            "GPIO alert handler for {GPIO} canceled during shutdown",
-                            "GPIO", name);
-                        return;
-                    }
-                    lg2::error("GPIO alert handler error for {GPIO}: {ERROR}",
-                               "GPIO", name, "ERROR", ec.message().c_str());
-                    return;
-                }
-                handler();
-            });
     }
     catch (const std::exception& e)
     {
@@ -881,28 +862,15 @@ void Manager::requestGPIOEvents(
     }
 }
 
-void Manager::alertEventHandler(
+void Manager::armAlertWait(
     boost::asio::posix::stream_descriptor& apmlAlertEvent,
     const gpiod::line& alertLine, size_t socket)
 {
-    gpiod::line_event gpioLineEvent = alertLine.event_read();
-
-    if (gpioLineEvent.event_type == gpiod::line_event::FALLING_EDGE)
-    {
-        lg2::debug("Falling Edge: APML Alert received");
-
-        if (rcd == nullptr)
-        {
-            rcd = std::make_shared<FatalCperRecord>();
-        }
-
-        decodeInterrupt(socket);
-    }
-
     apmlAlertEvent.async_wait(
         boost::asio::posix::stream_descriptor::wait_read,
-        [this, alertLine, socket, apmlAlertEventPtr = &apmlAlertEvent](
-            const boost::system::error_code& ec) mutable {
+        [this, alertLinePtr = &alertLine, socket,
+         apmlAlertEventPtr = &apmlAlertEvent](
+            const boost::system::error_code& ec) {
             if (ec)
             {
                 if (ec == boost::asio::error::operation_aborted)
@@ -910,12 +878,58 @@ void Manager::alertEventHandler(
                     lg2::debug("GPIO APML alert event canceled during shutdown");
                     return;
                 }
-                lg2::error("APML alert handler error: {ERROR}", "ERROR",
-                           ec.message().c_str());
+                lg2::error("APML alert wait failed on socket {SOCKET}: {ERROR}. "
+                           "Waiting again in 1 second",
+                           "SOCKET", socket, "ERROR", ec.message().c_str());
+
+                // No event to read: wait again later instead of calling
+                // alertEventHandler(), whose event_read() would block.
+                auto retryTimer = std::make_shared<boost::asio::steady_timer>(
+                    io, std::chrono::seconds(1));
+                retryTimer->async_wait(
+                    [this, retryTimer, alertLinePtr, socket,
+                     apmlAlertEventPtr](const boost::system::error_code& tec) {
+                        if (tec)
+                        {
+                            return;
+                        }
+                        armAlertWait(*apmlAlertEventPtr, *alertLinePtr, socket);
+                    });
                 return;
             }
-            alertEventHandler(*apmlAlertEventPtr, alertLine, socket);
+            alertEventHandler(*apmlAlertEventPtr, *alertLinePtr, socket);
         });
+}
+
+void Manager::alertEventHandler(
+    boost::asio::posix::stream_descriptor& apmlAlertEvent,
+    const gpiod::line& alertLine, size_t socket)
+{
+    // An exception here would end io.run() and the service with it, losing
+    // the record being harvested. Log it and keep handling alerts.
+    try
+    {
+        gpiod::line_event gpioLineEvent = alertLine.event_read();
+
+        if (gpioLineEvent.event_type == gpiod::line_event::FALLING_EDGE)
+        {
+            lg2::debug("Falling Edge: APML Alert received");
+
+            if (rcd == nullptr)
+            {
+                rcd = std::make_shared<FatalCperRecord>();
+            }
+
+            decodeInterrupt(socket);
+        }
+    }
+    catch (const std::exception& e)
+    {
+        lg2::error("APML alert handling failed on socket {SOCKET}: {ERROR}",
+                   "SOCKET", socket, "ERROR", e.what());
+    }
+
+    armAlertWait(apmlAlertEvent, alertLine, socket);
 }
 
 bool Manager::filterReportedMcaRecords(uint16_t sectionCount,

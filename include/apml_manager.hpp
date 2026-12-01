@@ -100,18 +100,30 @@ class Manager : public amd::ras::Manager
     /**
      * @brief Requests GPIO events for hardware alert handling.
      *
-     * @details This function configures a GPIO line and stream descriptor to
-     * listen for events. It triggers the provided callback function upon event
-     * detection.
+     * @details This function requests both-edge events on a GPIO line and
+     * assigns the line's event file descriptor to the stream descriptor.
+     * armAlertWait() then waits for the events.
      *
      * @param[in] gpioPin The GPIO pin to monitor.
-     * @param[in] callback The function to call when an event is detected.
      * @param[in] line The GPIO line to use for event detection.
      * @param[in] stream The stream descriptor used to listen for events.
      */
-    void requestGPIOEvents(const std::string&, const std::function<void()>&,
-                           gpiod::line&,
+    void requestGPIOEvents(const std::string&, gpiod::line&,
                            boost::asio::posix::stream_descriptor&);
+
+    /**
+     * @brief Waits for the next event on an APML alert line.
+     *
+     * @details Calls alertEventHandler() when the line has an event. A wait
+     * that fails for a reason other than shutdown is armed again after one
+     * second, so alerts keep being handled.
+     *
+     *  @param[in] apmlAlertEvent - Stream descriptor for the APML alert event.
+     *  @param[in] alertLine - GPIO line for the alert.
+     *  @param[in] socket - Socket number associated with the alert.
+     */
+    void armAlertWait(boost::asio::posix::stream_descriptor&,
+                      const gpiod::line&, size_t);
 
     /**
      * @brief Handler for alert events.
