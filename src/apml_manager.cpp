@@ -160,14 +160,24 @@ void Manager::platformInitialize()
                 (std::find(whModels.begin(), whModels.end(), platInfo->model) !=
                  whModels.end()))
             {
+                std::vector<size_t> pendingSockets;
                 for (size_t i : socIndex)
                 {
+                    if (isAlertPending(i))
+                    {
+                        pendingSockets.push_back(i);
+                    }
                     clearSbrmiAlertMask(i);
                 }
 
                 runTimeErrorPolling();
 
                 runtimeErrPollingSupported = true;
+
+                for (size_t i : pendingSockets)
+                {
+                    harvestPendingAlert(i);
+                }
             }
             else
             {
@@ -190,8 +200,13 @@ void Manager::platformInitialize()
             "Platform already initialized. Re-initializing after host state change");
         pmfwRuntimeReady = true;
 
+        std::vector<size_t> pendingSockets;
         for (size_t i : socIndex)
         {
+            if (isAlertPending(i))
+            {
+                pendingSockets.push_back(i);
+            }
             clearSbrmiAlertMask(i);
         }
 
@@ -201,6 +216,11 @@ void Manager::platformInitialize()
         if (runtimeErrPollingSupported == true)
         {
             runTimeErrorPolling();
+        }
+
+        for (size_t i : pendingSockets)
+        {
+            harvestPendingAlert(i);
         }
     }
 }
@@ -728,6 +748,75 @@ void Manager::releaseUdevReSrc()
     {
         apml_unregister_udev_monitor(&ud[i]);
     }
+}
+
+bool Manager::isAlertPending(uint8_t socNum)
+{
+    uint8_t sbrmiStatus = 0;
+    uint8_t rasStatus = 0;
+
+    if (read_sbrmi_status(socNum, &sbrmiStatus) != OOB_SUCCESS)
+    {
+        lg2::error("Socket {SOC}: Failed to read SBRMIx02 status", "SOC",
+                   socNum);
+    }
+    if (read_sbrmi_ras_status(socNum, &rasStatus) != OOB_SUCCESS)
+    {
+        lg2::error("Socket {SOC}: Failed to read SBRMIx4C status", "SOC",
+                   socNum);
+    }
+
+    // An alert raised before the service watches the alert (for example a
+    // boot-time error during BIOS POST) gives no new GPIO edge or UEVENT.
+    // SBRMIx02 bit 3 and SBRMIx4C stay set until the BMC clears them.
+    if ((sbrmiStatus & 0x08) || rasStatus)
+    {
+        lg2::info(
+            "Socket {SOC}: RAS alert already pending at start (SBRMIx02 {STS}, SBRMIx4C {RAS})",
+            "SOC", socNum, "STS", lg2::hex, sbrmiStatus, "RAS", lg2::hex,
+            rasStatus);
+        return true;
+    }
+
+    return false;
+}
+
+void Manager::harvestPendingAlert(uint8_t socNum)
+{
+    if (rcd == nullptr)
+    {
+        rcd = std::make_shared<FatalCperRecord>();
+    }
+
+    if (alertHandleMode == "GPIO")
+    {
+        // Reads and clears SBRMIx02 bit 3 and SBRMIx4C itself.
+        decodeInterrupt(socNum);
+        return;
+    }
+
+    uint8_t rasStatus = 0;
+    if (read_sbrmi_ras_status(socNum, &rasStatus) != OOB_SUCCESS)
+    {
+        lg2::error("Socket {SOC}: Failed to read SBRMIx4C status", "SOC",
+                   socNum);
+        return;
+    }
+
+    if (rasStatus == 0)
+    {
+        // Only SBRMIx02 bit 3 was set; clearSbrmiAlertMask() cleared it.
+        return;
+    }
+
+    lg2::info("Socket {SOC}: Harvesting pending RAS alert. SBRMIx4C {RAS}",
+              "SOC", socNum, "RAS", lg2::hex, rasStatus);
+
+    decodeInterrupt(socNum, rasStatus);
+
+    // No UEVENT came for this alert, so clear SBRMIx4C (write-one-to-clear)
+    // here. Otherwise it stays set and is harvested again at the next start.
+    writeOobRegister(socNum, 0x4C, rasStatus);
 }
 
 void Manager::clearSbrmiAlertMask(uint8_t socNum)
