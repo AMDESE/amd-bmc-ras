@@ -57,6 +57,7 @@ struct PprFileEntry
 {
     uint8_t socNum;
     PprPayload payload;
+    std::string fruText;
 };
 
 // DRAM row targeted by a repair:
@@ -170,6 +171,7 @@ static void writeJson(const std::string& path, uint32_t repairType,
         entry["RepairType"]    = repairType;
         entry["RepairEntryNum"] = entryNum++;
         entry["SocNum"]         = static_cast<uint32_t>(fileEntry.socNum);
+        entry["FruText"]        = fileEntry.fruText;
         entry["Payload"]        = nlohmann::json::array();
 
         for (const auto word : fileEntry.payload)
@@ -226,11 +228,16 @@ void generatePprJsonFiles(const std::shared_ptr<McaRuntimeCperRecord>& ptr,
     constexpr int kStatusHi    =  3;
     constexpr int kAddrLo      =  4;
     constexpr int kAddrHi      =  5;
+    constexpr int kConfigLo    =  8;
     constexpr int kIpidLo      = 10;
     constexpr int kIpidHi      = 11;
     constexpr int kSyndLo      = 12;
+    constexpr int kSynd1Lo     = 20; // MCA_SYND1/MCA_SYND2 hold FRU text
     constexpr int kTransAddrLo = 28;
     constexpr int kTransAddrHi = 29;
+
+    constexpr uint32_t fruTextInMca = 1U << 9; // MCA_CONFIG[FRUTextInMca]
+    constexpr size_t   fruTextLen   = 16;
 
     std::lock_guard<std::mutex> lock(pprHistoryMtx);
 
@@ -399,6 +406,24 @@ void generatePprJsonFiles(const std::shared_ptr<McaRuntimeCperRecord>& ptr,
             const RepairKey key =
                 makeRepairKey(range.socNum, e, ece == errCodeEcsRow);
 
+            // FRU text (e.g. DIMM silkscreen label) reported by firmware
+            std::string fruText;
+            if ((d[kConfigLo] & fruTextInMca) != 0U)
+            {
+                char buf[fruTextLen]{};
+                memcpy(buf, &d[kSynd1Lo], fruTextLen);
+                fruText.assign(buf, strnlen(buf, fruTextLen));
+
+                for (const char c : fruText)
+                {
+                    if (c < 0x20 || c > 0x7E)
+                    {
+                        fruText.clear();
+                        break;
+                    }
+                }
+            }
+
             // Runtime request: corrected errors only, once per row per host
             // boot.
             if (corrected)
@@ -438,7 +463,7 @@ void generatePprJsonFiles(const std::shared_ptr<McaRuntimeCperRecord>& ptr,
                 {
                     // Pack RT payload
                     e.RepairType = 0U;
-                    PprFileEntry rt{range.socNum, {}};
+                    PprFileEntry rt{range.socNum, {}, fruText};
                     packPayload(e, rt.payload.data());
                     rtEntries.push_back(rt);
                     rtRequested.insert(key);
@@ -454,7 +479,7 @@ void generatePprJsonFiles(const std::shared_ptr<McaRuntimeCperRecord>& ptr,
                 eBt.RepairType = 0U;
                 eBt.AddressLo = 0U;
                 eBt.AddressHi = 0U;
-                PprFileEntry bt{range.socNum, {}};
+                PprFileEntry bt{range.socNum, {}, fruText};
                 packPayload(eBt, bt.payload.data());
                 btEntries.push_back(bt);
                 btRequested.insert(key);
