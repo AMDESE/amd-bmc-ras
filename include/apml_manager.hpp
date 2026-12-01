@@ -300,6 +300,27 @@ class Manager : public amd::ras::Manager
      */
     void clearSbrmiAlertMask(uint8_t socNum);
 
+    /** @brief Check for a RAS alert raised before the service watches it.
+     *
+     *  @details Reads SBRMIx02 bit 3 and SBRMIx4C. An alert raised before
+     *  the alert is watched (for example a boot-time error during BIOS POST)
+     *  gives no new GPIO edge or UEVENT, so it must be found here.
+     *
+     *  @param[in] socNum - Socket number of the processor.
+     *
+     *  @return true if a RAS alert is pending on the socket.
+     */
+    bool isAlertPending(uint8_t socNum);
+
+    /** @brief Harvest a RAS alert found pending at start.
+     *
+     *  @details Decodes the pending alert as the configured alert mode
+     *  (GPIO or UEVENT) does, then clears SBRMIx4C in UEVENT mode.
+     *
+     *  @param[in] socNum - Socket number of the processor.
+     */
+    void harvestPendingAlert(uint8_t socNum);
+
     /** @brief Called when the host power state changes.
      *
      *  @details Performs APML-specific actions on host state transitions,
