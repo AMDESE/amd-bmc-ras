@@ -9,8 +9,10 @@ extern "C"
 #include <phosphor-logging/lg2.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <filesystem>
 #include <fstream>
+#include <thread>
 
 namespace amd
 {
@@ -146,8 +148,61 @@ void requestHostTransition(std::string command)
         std::variant<std::string>{command});
 }
 
+// The host reports Off 6-8 s after the RSMRST pulse on Anacapa; keep a margin.
+constexpr int rsmrstOffTimeoutSec = 20;
+
+static std::atomic<bool> rsmrstRecoveryPending{false};
+
+static void powerOnAfterRsmrst()
+{
+    sdbusplus::bus_t bus = sdbusplus::bus::new_default();
+
+    bool hostOff = false;
+    for (int i = 0; i < rsmrstOffTimeoutSec && !hostOff; i++)
+    {
+        sleep(1);
+        hostOff = amd::ras::util::getProperty<std::string>(
+                      bus, "xyz.openbmc_project.State.Host",
+                      "/xyz/openbmc_project/state/host0",
+                      "xyz.openbmc_project.State.Host", "CurrentHostState") ==
+                  "xyz.openbmc_project.State.Host.HostState.Off";
+    }
+    if (!hostOff)
+    {
+        lg2::error("Host did not power off within {SEC}s after RSMRST", "SEC",
+                   rsmrstOffTimeoutSec);
+        return;
+    }
+
+    lg2::info("Host is off after RSMRST, powering it on");
+
+    // Synchronous so the request is delivered before this thread exits.
+    try
+    {
+        auto method =
+            bus.new_method_call("xyz.openbmc_project.State.Host",
+                                "/xyz/openbmc_project/state/host0",
+                                "org.freedesktop.DBus.Properties", "Set");
+        method.append("xyz.openbmc_project.State.Host",
+                      "RequestedHostTransition",
+                      std::variant<std::string>{
+                          "xyz.openbmc_project.State.Host.Transition.On"});
+        bus.call(method);
+    }
+    catch (const sdbusplus::exception_t& e)
+    {
+        lg2::error("Failed to power on the host: {ERROR}", "ERROR", e.what());
+    }
+}
+
 void triggerRsmrstReset()
 {
+    if (rsmrstRecoveryPending.exchange(true))
+    {
+        lg2::warning("RSMRST recovery already in progress");
+        return;
+    }
+
     boost::system::error_code ec;
     boost::asio::io_context io_conn;
     auto conn = std::make_shared<sdbusplus::asio::connection>(io_conn);
@@ -164,18 +219,12 @@ void triggerRsmrstReset()
         "xyz.openbmc_project.Control.Host.SOCReset", "SOCReset");
 
     sleep(1);
-    sdbusplus::bus_t bus = sdbusplus::bus::new_default();
-    std::string currentHostState = amd::ras::util::getProperty<std::string>(
-        bus, "xyz.openbmc_project.State.Host",
-        "/xyz/openbmc_project/state/host0", "xyz.openbmc_project.State.Host",
-        "currentHostState");
 
-    if (currentHostState.compare(
-            "xyz.openbmc_project.State.Host.HostState.Off") == 0)
-    {
-        std::string command = "xyz.openbmc_project.State.Host.Transition.On";
-        requestHostTransition(command);
-    }
+    // Detached so the RAS event loop keeps serving D-Bus while waiting.
+    std::thread([]() {
+        powerOnAfterRsmrst();
+        rsmrstRecoveryPending = false;
+    }).detach();
 }
 
 void triggerSysReset()

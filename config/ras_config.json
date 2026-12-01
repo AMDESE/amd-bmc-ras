@@ -10,14 +10,14 @@
         {
             "SystemRecoveryMode": {
                 "Description": "System recovery mode",
-                "Value": "NO_RESET",
+                "Value": "COLD_RESET",
                 "ValidOptions": ["COLD_RESET", "WARM_RESET", "NO_RESET"]
             }
         },
         {
             "ResetSignalType": {
                 "Description": "Reset Signal Type",
-                "Value": "SYS_RST",
+                "Value": "RSMRST",
                 "ValidOptions": ["SYS_RST", "RSMRST"]
             }
         },
