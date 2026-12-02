@@ -198,6 +198,8 @@ void Manager::platformInitialize()
             (std::find(whModels.begin(), whModels.end(), platInfo->model) !=
              whModels.end()))
         {
+            florencePlatform = (platInfo->family == florenceFamilyId);
+
             currentHostStateMonitor();
 
             for (size_t i : socIndex)
@@ -967,7 +969,7 @@ void Manager::handleSysMgmtCtrlError(uint8_t socNum)
         rcd = std::make_shared<FatalCperRecord>();
     }
 
-    harvestBreakEvent(socNum);
+    harvestMp0OutBndMsg(socNum);
 
     configMgr.incrementNoncorrectableOtherError(socNum);
     configMgr.updateErrorCountDbus();

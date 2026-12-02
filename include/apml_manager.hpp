@@ -415,6 +415,19 @@ class Manager : public amd::ras::Manager
      */
     void harvestMcaDataBanks(uint8_t, struct ras_df_err_chk);
 
+    /** @brief Harvest a control plane (reset_ctrl_err) error.
+     *
+     * @details With the re-architected BreakEvent flow the firmware logs the
+     * control plane error in an MCA bank and reports it through
+     * Mp0OutBndMsg only as a notice. This function reads and logs that
+     * notice, then reads the logging MCA bank(s) over APML to build the
+     * fatal CPER. If no valid MCA bank can be read, the CPER falls back to the
+     * raw Mp0OutBndMsg bytes. It also updates the error counts.
+     *
+     * @param[in] socNum - Socket that raised the alert.
+     */
+    void harvestControlPlaneError(uint8_t socNum);
+
     /** @brief Decode MCA IPID register to identify the logical core.
      *
      * @details Decodes the MCA_IPID 64-bit register to extract hardware ID,
