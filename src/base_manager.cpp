@@ -24,8 +24,9 @@ extern "C"
 constexpr size_t base16 = 16;
 constexpr size_t maxByte = 0xFF;
 constexpr uint32_t badData = 0xBAADDA7A;
-constexpr size_t breakEventContext = 3;
-constexpr uint16_t breakEventBanks = 1;
+// Mp0OutBndMsg (SBRMI 0x80-0x87) fallback record layout.
+constexpr size_t mp0OutBndMsgContext = 3;
+constexpr uint16_t mp0OutBndMsgBanks = 1;
 
 namespace amd
 {
@@ -571,51 +572,26 @@ void Manager::processMcaBankSignatures(size_t sectionIdx, uint16_t numBanks)
     }
 }
 
-void Manager::harvestBreakEvent(uint8_t socNum)
+size_t Manager::readMp0OutBndMsg(uint8_t socNum,
+                                 std::array<uint32_t, mp0OutBndMsgLen>& msg)
 {
-    constexpr uint8_t baseReg = 0x80;
-    constexpr size_t regCount = 8;
+    size_t validBytes = 0;
 
-    size_t sectionIdx = 0;
-    if (!toLogicalIndex(socNum, sectionIdx))
-    {
-        lg2::error("Break event reported for socket P{SOC}, which is not part "
-                   "of the configured topology [{TOPOLOGY}]. Dropping the "
-                   "event.",
-                   "SOC", socNum, "TOPOLOGY", socketTopologyStr());
-        return;
-    }
+    // On Florence the BMC must finish well inside the delay the firmware
+    // holds before the reset, so the retry budget is deliberately small.
+    const uint16_t retries =
+        florencePlatform ? mp0OutBndMsgRetries : mp0OutBndMsgLegacyRetries;
 
-    const uint16_t sectionCount = fatalSectionCount();
-
-    if (rcd == nullptr)
-    {
-        rcd = std::make_shared<FatalCperRecord>();
-    }
-
-    initFatalCperRecord(sectionCount);
-
-    amd::ras::util::cper::dumpProcessorError(rcd, sectionIdx, cpuId,
-                                             breakEventBanks);
-    amd::ras::util::cper::dumpContext(rcd, breakEventBanks, 0, sectionIdx, ppin,
-                                      uCode, breakEventContext);
-
-    for (uint16_t section = 0; section < sectionCount; ++section)
-    {
-        std::memset(rcd->SectionDescriptor[section].FruString, 0, 20);
-        std::strncpy(rcd->SectionDescriptor[section].FruString, "SmnError", 19);
-        rcd->SectionDescriptor[section].FruString[19] = '\0';
-    }
-
-    for (size_t offset = 0; offset < regCount; ++offset)
+    for (size_t offset = 0; offset < mp0OutBndMsgLen; ++offset)
     {
         uint8_t regValue = 0;
-        const uint32_t reg = static_cast<uint32_t>(baseReg + offset);
+        const uint32_t reg =
+            static_cast<uint32_t>(mp0OutBndMsgBaseReg + offset);
         oob_status_t ret = esmi_oob_read_byte(socNum, reg, SBRMI, &regValue);
 
         if (ret != OOB_SUCCESS)
         {
-            uint16_t retryCount = 10;
+            uint16_t retryCount = retries;
             while (retryCount > 0)
             {
                 ret = esmi_oob_read_byte(socNum, reg, SBRMI, &regValue);
@@ -632,16 +608,89 @@ void Manager::harvestBreakEvent(uint8_t socNum)
         {
             lg2::error("Socket {SOC}: Failed to read register: {REGISTER}",
                        "SOC", socNum, "REGISTER", lg2::hex, reg);
-            rcd->ErrorRecord[sectionIdx].CrashDumpData[0].McaData[offset] =
-                badData;
+            msg[offset] = badData;
             continue;
         }
 
-        rcd->ErrorRecord[sectionIdx].CrashDumpData[0].McaData[offset] =
-            regValue;
+        msg[offset] = regValue;
+        validBytes++;
     }
 
-    // Keep break-event records aligned with existing APML/PLDM CPER format.
+    return validBytes;
+}
+
+void Manager::logMp0OutBndMsg(
+    uint8_t socNum, const std::array<uint32_t, mp0OutBndMsgLen>& msg) const
+{
+    // TODO: decode the "error logged in MCA" notice (category, code and the
+    // bank to read) once the encoding is finalized in the Florence RAS
+    // firmware architecture spec. Until then the notice is only logged and
+    // every valid MCA bank is harvested.
+    lg2::info("Socket {SOC}: Mp0OutBndMsg [{B0} {B1} {B2} {B3} {B4} {B5} {B6} "
+              "{B7}]",
+              "SOC", socNum, "B0", lg2::hex, msg[0], "B1", lg2::hex, msg[1],
+              "B2", lg2::hex, msg[2], "B3", lg2::hex, msg[3], "B4", lg2::hex,
+              msg[4], "B5", lg2::hex, msg[5], "B6", lg2::hex, msg[6], "B7",
+              lg2::hex, msg[7]);
+}
+
+void Manager::harvestMp0OutBndMsg(
+    uint8_t socNum, const std::array<uint32_t, mp0OutBndMsgLen>* notice)
+{
+    size_t sectionIdx = 0;
+    if (!toLogicalIndex(socNum, sectionIdx))
+    {
+        lg2::error("Control plane error reported for socket P{SOC}, which is "
+                   "not part of the configured topology [{TOPOLOGY}]. "
+                   "Dropping the event.",
+                   "SOC", socNum, "TOPOLOGY", socketTopologyStr());
+        return;
+    }
+
+    const uint16_t sectionCount = fatalSectionCount();
+
+    if (rcd == nullptr)
+    {
+        rcd = std::make_shared<FatalCperRecord>();
+    }
+
+    initFatalCperRecord(sectionCount);
+
+    amd::ras::util::cper::dumpProcessorError(rcd, sectionIdx, cpuId,
+                                             mp0OutBndMsgBanks);
+    amd::ras::util::cper::dumpContext(rcd, mp0OutBndMsgBanks, 0, sectionIdx,
+                                      ppin, uCode, mp0OutBndMsgContext);
+
+    for (uint16_t section = 0; section < sectionCount; ++section)
+    {
+        std::memset(rcd->SectionDescriptor[section].FruString, 0, 20);
+        std::strncpy(rcd->SectionDescriptor[section].FruString, "SmnError", 19);
+        rcd->SectionDescriptor[section].FruString[19] = '\0';
+    }
+
+    std::array<uint32_t, mp0OutBndMsgLen> msg{};
+    if (notice != nullptr)
+    {
+        // The caller already read (and logged) the message. Do not read it
+        // again, since every failed byte costs the retry budget.
+        msg = *notice;
+    }
+    else
+    {
+        readMp0OutBndMsg(socNum, msg);
+        if (florencePlatform)
+        {
+            logMp0OutBndMsg(socNum, msg);
+        }
+    }
+
+    for (size_t offset = 0; offset < mp0OutBndMsgLen; ++offset)
+    {
+        rcd->ErrorRecord[sectionIdx].CrashDumpData[0].McaData[offset] =
+            msg[offset];
+    }
+
+    // Keep these records aligned with existing APML/PLDM CPER format.
     rcd->ErrorRecord[sectionIdx].RegisterArraySize = 32;
 }
 

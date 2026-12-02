@@ -160,6 +160,8 @@ void Manager::platformInitialize()
                 (std::find(whModels.begin(), whModels.end(), platInfo->model) !=
                  whModels.end()))
             {
+                florencePlatform = (platInfo->family == florenceFamilyId);
+
                 for (size_t i : socIndex)
                 {
                     clearSbrmiAlertMask(i);
@@ -2230,6 +2232,48 @@ bool Manager::harvestMcaValidityCheck(uint8_t info,
     return mcaValidityCheck;
 }
 
+void Manager::harvestControlPlaneError(uint8_t socNum)
+{
+    // The re-architected BreakEvent flow applies to Florence only. Other
+    // platforms keep reporting the raw Mp0OutBndMsg bytes.
+    if (!florencePlatform)
+    {
+        harvestMp0OutBndMsg(socNum);
+        configMgr.incrementNoncorrectableOtherError(socNum);
+        return;
+    }
+
+    struct ras_df_err_chk errorCheck = {};
+
+    // The notice only says the error is logged in MCA. Log it for
+    // diagnosis; the bank itself is read below.
+    std::array<uint32_t, mp0OutBndMsgLen> notice{};
+    if (readMp0OutBndMsg(socNum, notice) != 0)
+    {
+        logMp0OutBndMsg(socNum, notice);
+    }
+
+    // The firmware holds the reset for a while so the BMC can read the MCA
+    // bank over APML. Read it before any recovery action is triggered.
+    contextType = crashdump;
+    if (harvestMcaValidityCheck(socNum, &errorCheck))
+    {
+        lg2::info("Socket {SOC}: Control plane error logged in MCA. "
+                  "Harvesting MCA banks",
+                  "SOC", socNum);
+        // Updates the per-core / other error counts.
+        harvestMcaDataBanks(socNum, errorCheck);
+        return;
+    }
+
+    lg2::error("Socket {SOC}: No valid MCA bank found for the control plane "
+               "error. Falling back to the Mp0OutBndMsg record",
+               "SOC", socNum);
+    // Reuse the notice read above instead of reading the registers again.
+    harvestMp0OutBndMsg(socNum, &notice);
+    configMgr.incrementNoncorrectableOtherError(socNum);
+}
+
 bool Manager::markSocketAlertProcessed(uint8_t socNum)
 {
     size_t logicalIdx = 0;
@@ -2565,9 +2609,8 @@ bool Manager::decodeInterrupt(uint8_t socNum, uint32_t src)
                 resetDrivingErrorReceived[socketIndex] = true;
             }
 
-            harvestBreakEvent(socNum);
+            harvestControlPlaneError(socNum);
             cpuAlertProcessed.assign(cpuCount, true);
-            configMgr.incrementNoncorrectableOtherError(socNum);
         }
         else if (src & resetHangErr)
         {
@@ -3019,9 +3062,8 @@ bool Manager::decodeInterrupt(uint8_t socNum)
                         resetDrivingErrorReceived[socketIndex] = true;
                     }
 
-                    harvestBreakEvent(socNum);
+                    harvestControlPlaneError(socNum);
                     cpuAlertProcessed.assign(cpuCount, true);
-                    configMgr.incrementNoncorrectableOtherError(socNum);
                 }
                 else if (buf & resetHangErr)
                 {
