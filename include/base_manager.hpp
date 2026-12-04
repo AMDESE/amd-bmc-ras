@@ -89,6 +89,7 @@ class Manager
     size_t cpuCount;
     uint32_t boardId;
     uint32_t familyId;
+    uint32_t cpuModel = 0;
     uint8_t progId;
     uint64_t recordId;
     std::unique_ptr<CpuId[]> cpuId;

@@ -78,7 +78,13 @@ static const char* getRequestTypeStr(uint8_t reqType)
     }
 }
 
-constexpr size_t chipSelNumPos = 21;
+// Chip-select number position in the DRAM CECC runtime error info dword.
+//
+// Hardware ordering (PPR Volume 5 Table 178 is being corrected to match,
+// PLAT-217270):
+//   [26] sub channel, [25:24] chip-select number, [23:21] PLR.
+// PLR and the sub channel are not part of the DIMM index.
+constexpr size_t chipSelNumPos = 24;
 constexpr size_t mcaErrOverflow = 8;
 constexpr size_t dramCeccErrOverflow = 16;
 constexpr size_t pcieErrOverflow = 32;
@@ -147,6 +153,7 @@ void Manager::platformInitialize()
         if (ret == OOB_SUCCESS)
         {
             familyId = platInfo->family;
+            cpuModel = platInfo->model;
             break;
         }
         lg2::error("Failed to get processor info. RET: {RET}", "RET", ret);
@@ -1322,7 +1329,7 @@ void Manager::runTimeErrorInfoCheck(uint8_t errType, uint8_t reqType)
                 {
                     if (instVec[i].number_of_inst != 0)
                     {
-                        harvestDramCeccErrorCounters(instVec[i], i);
+                        harvestDramCeccErrorCounters(instVec[i], socIndex[i]);
                     }
                 }
             }
@@ -4048,6 +4055,62 @@ void Manager::dumpProcErrorSection(
     }
 }
 
+// DIMM channel letter for one UMC instance.
+//
+// SP7 (and other non-SP8 models): each DDR5 channel is one UMC pair (2k and
+// 2k+1). Within an IOD the letter is the bit-reversed pair index, counted
+// down from the last letter of that IOD (existing SP7 Table 304 order).
+//
+// SP8 (models 90h-9Bh and A0h-ABh): APML UMC 0-7 are UMC instances 0-7 on
+// IO die 0 and APML UMC 8-15 are UMC instances 0-7 on IO die 1. The channel
+// follows the UMC to Memory Channel Mapping of the SP8 Memory Population
+// Guidelines (69036) Table 1:
+//   IO die 0: A = UMC 6/7, B = UMC 2/3, C = UMC 4/5, D = UMC 0/1
+//   IO die 1: E = UMC 6/7, F = UMC 2/3, G = UMC 4/5, H = UMC 0/1
+static bool isSp8Model(uint32_t model)
+{
+    return (model >= 0x90 && model <= 0x9B) || (model >= 0xA0 && model <= 0xAB);
+}
+
+static char dramCeccChannelLetter(uint32_t model, uint8_t umc)
+{
+    if (isSp8Model(model))
+    {
+        constexpr char sp8ChannelByUmc[] = {
+            'D', 'D', 'B', 'B', 'C', 'C', 'A', 'A', // IO die 0
+            'H', 'H', 'F', 'F', 'G', 'G', 'E', 'E', // IO die 1
+        };
+        if (umc >= sizeof(sp8ChannelByUmc))
+        {
+            return '\0';
+        }
+        return sp8ChannelByUmc[umc];
+    }
+
+    constexpr unsigned pairsPerIod = 8u;
+    constexpr unsigned reverseBits = 3u;
+    constexpr unsigned umcCount = pairsPerIod * 4u;
+
+    if (umc >= umcCount)
+    {
+        return '\0';
+    }
+
+    const unsigned pair = umc / 2u;
+    const unsigned iod = pair / pairsPerIod;
+    unsigned value = pair % pairsPerIod;
+    unsigned reversed = 0;
+
+    for (unsigned bit = 0; bit < reverseBits; ++bit)
+    {
+        reversed = (reversed << 1u) | (value & 1u);
+        value >>= 1u;
+    }
+
+    const unsigned offset = (pairsPerIod - 1u) - reversed;
+    return static_cast<char>('A' + (iod * pairsPerIod) + offset);
+}
+
 void Manager::harvestDramCeccErrorCounters(struct ras_rt_valid_err_inst inst,
                                            uint8_t socNum)
 {
@@ -4059,116 +4122,119 @@ void Manager::harvestDramCeccErrorCounters(struct ras_rt_valid_err_inst inst,
         configMgr.getAttribute("ApmlRetries");
     int64_t* retryCount = std::get_if<int64_t>(&apmlRetry);
 
-    if (inst.number_of_inst != 0)
+    if (inst.number_of_inst == 0)
     {
-        uint16_t n = 0;
-        while (n < inst.number_of_inst)
-        {
-            memset(&dataIn, 0, sizeof(dataIn));
-            memset(&dataOut, 0, sizeof(dataOut));
-            dataIn.valid_inst_index = n;
-            dataIn.offset = 0;
-            dataIn.category = dramCeccErr;
-
-            ret = get_bmc_ras_run_time_error_info(socNum, dataIn, &dataOut);
-
-            if (ret != OOB_SUCCESS)
-            {
-                // retry
-                while (*retryCount > 0)
-                {
-                    memset(&dataIn, 0, sizeof(dataIn));
-                    memset(&dataOut, 0, sizeof(dataOut));
-                    dataIn.offset = 0;
-                    dataIn.category = dramCeccErr;
-                    dataIn.valid_inst_index = n;
-
-                    ret = get_bmc_ras_run_time_error_info(socNum, dataIn,
-                                                          &dataOut);
-                    if (ret == OOB_SUCCESS)
-                    {
-                        break;
-                    }
-                    (*retryCount)--;
-                    sleep(1);
-                }
-            }
-            n++;
-        }
-
-        if (ret == OOB_SUCCESS)
-        {
-            uint16_t dimmErrCount;
-            uint8_t ch_num;
-            uint8_t chip_sel_num;
-
-            dimmErrCount = dataOut & 0xFFFF;
-
-            ch_num = (dataOut >> 16) & 0x1F;
-
-            lg2::info("Channel from the APML {CHN}", "CHN", ch_num);
-
-            std::map<int, char> dimmPairSequence = {
-                {0, 'H'},  {1, 'H'},  {2, 'D'},  {3, 'D'},  {4, 'F'},
-                {5, 'F'},  {6, 'B'},  {7, 'B'},  {8, 'G'},  {9, 'G'},
-                {10, 'C'}, {11, 'C'}, {12, 'E'}, {13, 'E'}, {14, 'A'},
-                {15, 'A'}, {16, 'P'}, {17, 'P'}, {18, 'L'}, {19, 'L'},
-                {20, 'N'}, {21, 'N'}, {22, 'J'}, {23, 'J'}, {24, 'O'},
-                {25, 'O'}, {26, 'K'}, {27, 'K'}, {28, 'M'}, {29, 'M'},
-                {30, 'I'}, {31, 'I'}};
-
-            char channel = '\0';
-
-            auto it = dimmPairSequence.find(ch_num);
-
-            if (it != dimmPairSequence.end())
-            {
-                channel = it->second;
-            }
-
-            std::string socNumStr = std::to_string(socNum);
-            std::string rootErrStatus = "P" + socNumStr + "_CHANNEL_" + channel;
-
-            chip_sel_num = (dataOut >> chipSelNumPos) & 3;
-
-            uint8_t DimmNumber = chip_sel_num >> 1;
-
-            if (DimmNumber)
-            {
-                rootErrStatus = rootErrStatus + std::to_string(DimmNumber);
-            }
-            lg2::info("Channel = {DIMM}", "DIMM", rootErrStatus);
-            lg2::info("Error count = {COUNT}", "COUNT", dimmErrCount);
-
-            std::string objectPath =
-                "/xyz/openbmc_project/inventory/Memory/" + rootErrStatus;
-
-            sdbusplus::bus::bus bus = sdbusplus::bus::new_default();
-            uint16_t correctableErrorCount =
-                amd::ras::util::getProperty<uint16_t>(
-                    bus, "xyz.openbmc_project.PCIe", objectPath.c_str(),
-                    "xyz.openbmc_project.Inventory.Item.Dimm",
-                    "CorrectableErrorCount");
-
-            correctableErrorCount = correctableErrorCount + dimmErrCount;
-
-            boost::asio::io_context io_conn;
-            auto conn = std::make_shared<sdbusplus::asio::connection>(io_conn);
-            conn->async_method_call(
-                [this](boost::system::error_code ec) {
-                    if (ec)
-                    {
-                        sd_journal_print(
-                            LOG_ERR, "Failed to Set Dimm ecc error count \n");
-                    }
-                },
-                "xyz.openbmc_project.PCIe", objectPath.c_str(),
-                "org.freedesktop.DBus.Properties", "Set",
-                "xyz.openbmc_project.Inventory.Item.Dimm",
-                "CorrectableErrorCount",
-                std::variant<uint16_t>(correctableErrorCount));
-        }
+        return;
     }
+
+    lg2::info("DRAM CECC valid instances on socket {SOC}: {NUM}, "
+              "bytes per instance: {BYTES}",
+              "SOC", socNum, "NUM", inst.number_of_inst, "BYTES",
+              inst.number_bytes);
+
+    for (uint16_t n = 0; n < inst.number_of_inst; ++n)
+    {
+        memset(&dataIn, 0, sizeof(dataIn));
+        memset(&dataOut, 0, sizeof(dataOut));
+        dataIn.valid_inst_index = n;
+        dataIn.offset = 0;
+        dataIn.category = dramCeccErr;
+
+        ret = get_bmc_ras_run_time_error_info(socNum, dataIn, &dataOut);
+
+        // PMFW rejected the request itself, so retrying cannot succeed.
+        if (ret != OOB_SUCCESS && ret != OOB_MAILBOX_INVALID_INPUT_ARGS)
+        {
+            while (*retryCount > 0)
+            {
+                memset(&dataIn, 0, sizeof(dataIn));
+                memset(&dataOut, 0, sizeof(dataOut));
+                dataIn.offset = 0;
+                dataIn.category = dramCeccErr;
+                dataIn.valid_inst_index = n;
+
+                ret = get_bmc_ras_run_time_error_info(socNum, dataIn, &dataOut);
+                if (ret == OOB_SUCCESS)
+                {
+                    break;
+                }
+                (*retryCount)--;
+                sleep(1);
+            }
+        }
+
+        if (ret != OOB_SUCCESS)
+        {
+            uint32_t mailboxIn = (static_cast<uint32_t>(n) << 16) |
+                                 (static_cast<uint32_t>(dramCeccErr) << 8);
+            lg2::error("Failed to read DRAM CECC runtime info for instance "
+                       "{INST} on socket {SOC}. RET: {RET}, mailbox input: "
+                       "{DIN}, valid instances: {NUM}, bytes: {BYTES}",
+                       "INST", n, "SOC", socNum, "RET", static_cast<int>(ret),
+                       "DIN", lg2::hex, mailboxIn, "NUM", inst.number_of_inst,
+                       "BYTES", inst.number_bytes);
+            continue;
+        }
+
+        updateDramCeccErrorCount(socNum, dataOut);
+    }
+}
+
+void Manager::updateDramCeccErrorCount(uint8_t socNum, uint32_t dataOut)
+{
+    uint16_t dimmErrCount = dataOut & 0xFFFF;
+    uint8_t ch_num = (dataOut >> 16) & 0x1F;
+
+    lg2::info("Channel from the APML {CHN}, data {DATA}", "CHN", ch_num, "DATA",
+              lg2::hex, dataOut);
+
+    char channel = dramCeccChannelLetter(cpuModel, ch_num);
+    if (channel == '\0')
+    {
+        lg2::error("No DRAM channel letter for UMC {CHN} on model {MODEL}",
+                   "CHN", ch_num, "MODEL", cpuModel);
+        return;
+    }
+
+    std::string rootErrStatus =
+        "P" + std::to_string(socNum) + "_CHANNEL_" + channel;
+
+    // Chip selects 0 and 1 are DIMM0. Chip selects 2 and 3 are DIMM1.
+    // This is the DIMM slot # of Table 306 (always 0 at 1DPC, 0/1 at 2DPC).
+    uint8_t chip_sel_num = (dataOut >> chipSelNumPos) & 3;
+    uint8_t DimmNumber = chip_sel_num >> 1;
+
+    if (DimmNumber)
+    {
+        rootErrStatus = rootErrStatus + std::to_string(DimmNumber);
+    }
+    lg2::info("Channel = {DIMM}", "DIMM", rootErrStatus);
+    lg2::info("Error count = {COUNT}", "COUNT", dimmErrCount);
+
+    std::string objectPath =
+        "/xyz/openbmc_project/inventory/Memory/" + rootErrStatus;
+
+    sdbusplus::bus::bus bus = sdbusplus::bus::new_default();
+    uint16_t correctableErrorCount = amd::ras::util::getProperty<uint16_t>(
+        bus, "xyz.openbmc_project.PCIe", objectPath.c_str(),
+        "xyz.openbmc_project.Inventory.Item.Dimm", "CorrectableErrorCount");
+
+    correctableErrorCount = correctableErrorCount + dimmErrCount;
+
+    boost::asio::io_context io_conn;
+    auto conn = std::make_shared<sdbusplus::asio::connection>(io_conn);
+    conn->async_method_call(
+        [this](boost::system::error_code ec) {
+            if (ec)
+            {
+                sd_journal_print(LOG_ERR,
+                                 "Failed to Set Dimm ecc error count \n");
+            }
+        },
+        "xyz.openbmc_project.PCIe", objectPath.c_str(),
+        "org.freedesktop.DBus.Properties", "Set",
+        "xyz.openbmc_project.Inventory.Item.Dimm", "CorrectableErrorCount",
+        std::variant<uint16_t>(correctableErrorCount));
 }
 
 } // namespace apml

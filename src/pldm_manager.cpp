@@ -188,6 +188,7 @@ void Manager::platformInitialize()
             if (ret == OOB_SUCCESS)
             {
                 familyId = platInfo->family;
+                cpuModel = platInfo->model;
                 break;
             }
             lg2::error("Failed to get processor info. RET: {RET}", "RET", ret);
