@@ -421,15 +421,22 @@ void calculateTimestamp(const std::shared_ptr<PtrType>& data)
     time_t tt = system_clock::to_time_t(now);
     tm utc_tm = *gmtime(&tt);
 
-    data->Header.TimeStamp.Seconds = utc_tm.tm_sec;
-    data->Header.TimeStamp.Minutes = utc_tm.tm_min;
-    data->Header.TimeStamp.Hours = utc_tm.tm_hour;
+    // UEFI CPER record header timestamp: every field except Flag is BCD
+    // (decoded with bcd2bin by the Linux kernel and with bcd_to_int by
+    // libcper); Century and Year split the full year, e.g. 20 and 26.
+    const auto toBcd = [](int value) {
+        return static_cast<uint8_t>(((value / 10) << 4) | (value % 10));
+    };
+    const int fullYear = utc_tm.tm_year + 1900;
+
+    data->Header.TimeStamp.Seconds = toBcd(utc_tm.tm_sec);
+    data->Header.TimeStamp.Minutes = toBcd(utc_tm.tm_min);
+    data->Header.TimeStamp.Hours = toBcd(utc_tm.tm_hour);
     data->Header.TimeStamp.Flag = singleBit;
-    data->Header.TimeStamp.Day = utc_tm.tm_mday;
-    data->Header.TimeStamp.Month = utc_tm.tm_mon + singleBit;
-    data->Header.TimeStamp.Year = utc_tm.tm_year;
-    data->Header.TimeStamp.Century = 20 + utc_tm.tm_year / hundred;
-    data->Header.TimeStamp.Year = data->Header.TimeStamp.Year % hundred;
+    data->Header.TimeStamp.Day = toBcd(utc_tm.tm_mday);
+    data->Header.TimeStamp.Month = toBcd(utc_tm.tm_mon + 1);
+    data->Header.TimeStamp.Year = toBcd(fullYear % hundred);
+    data->Header.TimeStamp.Century = toBcd(fullYear / hundred);
 }
 
 template <typename PtrType>
