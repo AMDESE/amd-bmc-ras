@@ -97,6 +97,20 @@ class Manager : public amd::ras::Manager
     boost::asio::steady_timer fatalDelayRetryTimer;
     int fatalDelayRetryCount;
 
+    /** @brief Outcome of the 6Ah fatal harvest delay override in the current
+     *  host boot. PMFW accepts at most 5 overrides per boot and does not
+     *  change its answer until the host resets, so the override is sent once
+     *  per boot. */
+    enum class FatalDelayState
+    {
+        notSent,  // nothing sent in this boot yet
+        retrying, // transport error, a retry is scheduled
+        set,      // the CPU accepted the override
+        refused,  // the CPU refused it; final for this boot
+        failed    // transport errors, retries used up
+    };
+    FatalDelayState fatalDelayState = FatalDelayState::notSent;
+
     /**
      * @brief Requests GPIO events for hardware alert handling.
      *
@@ -232,12 +246,29 @@ class Manager : public amd::ras::Manager
      *
      *  @details Arms the CPU's DelayResetOnSyncflood counter with the configured
      *  value so the system waits before resetting after a fatal error, giving the
-     *  BMC time to collect MCA data. A rejected request is retried from the
-     *  io loop.
+     *  BMC time to collect MCA data. Sent once per host boot: a request is only
+     *  made while nothing was sent in this boot. A refusal (status 0x1, seen as
+     *  OOB_MAILBOX_CMD_ABORTED, or DataOut 0) is final for the boot; only
+     *  transport errors are retried, a few times, from the io loop.
      *
      *  @param[in] isRetry - true when called by the retry timer.
      */
     void setFatalHarvestDelay(bool isRetry = false);
+
+    /** @brief Forgets the 6Ah outcome of the previous host boot.
+     *
+     *  @details Called when the host powers off and at BIOS post complete (a
+     *  new boot, warm or cold), where the CPU's per-boot override count and
+     *  delay are back to the BIOS settings.
+     */
+    void resetFatalHarvestDelay();
+
+    /** @brief Sends 6Ah when the service starts with the host already up.
+     *
+     *  @details A service restart keeps the outcome recorded under /run for
+     *  the current boot and does not send again.
+     */
+    void setFatalHarvestDelayOnServiceStart();
 
     /** @brief Cancel runtime polling timers on control fabric error. */
     void deactivateRuntimeErrorPolling();
