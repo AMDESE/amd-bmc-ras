@@ -21,6 +21,9 @@ extern "C"
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
+#include <filesystem>
+#include <fstream>
 #include <stdexcept>
 
 namespace amd
@@ -96,13 +99,18 @@ constexpr uint16_t maxMcaBanks = length32;
 constexpr uint16_t maxMcaWords = 64;
 static_assert(maxMcaWords <= mcaDataBankLen);
 constexpr uint8_t mcaDebugLogId = 32;
-// 6Ah retries: every 30 s for the first 10 attempts, then every 120 s. PMFW was
-// seen aborting 6Ah (OOB_MAILBOX_CMD_ABORTED) for more than 5 minutes after a
-// cold boot while the host was already running; give up after about 2 hours.
-constexpr int fatalDelayFastRetries = 10;
-constexpr int fatalDelayFastRetrySecs = 30;
-constexpr int fatalDelaySlowRetrySecs = 120;
-constexpr int fatalDelayRetryMax = 65;
+// 6Ah (BMC_RAS_DELAY_RESET_ON_SYNCFLOOD_OVERRIDE) is limited to 5 accepted
+// requests per boot instance and the value reverts to the BIOS setting after a
+// reset. PMFW answers a refused request (6th request in the boot, delay below
+// 5 minutes, request after a fatal error) with mailbox status 0x1, which the
+// library returns as OOB_MAILBOX_CMD_ABORTED; the answer does not change until
+// the host resets. So the override is sent once per boot and only transport
+// errors are retried, at most 3 times, keeping the total below the limit.
+constexpr int fatalDelayRetryMax = 3;
+constexpr int fatalDelayRetrySecs = 30;
+// Outcome of the override for the current host boot. /run survives a restart
+// of this service but not a BMC reboot.
+constexpr const char* fatalDelayStateFile = "/run/amd-ras/fatal-harvest-delay";
 
 void writeOobRegister(uint8_t info, uint32_t reg, uint32_t value)
 {
@@ -201,8 +209,12 @@ void Manager::currentHostStateMonitor()
             cfErrorReceived = false;
             cfLatchLogged = false;
 
-            if (*currentHostState !=
+            if (*currentHostState ==
                 "xyz.openbmc_project.State.Host.HostState.Off")
+            {
+                resetFatalHarvestDelay();
+            }
+            else
             {
                 lg2::info("Current host state monitor changed");
                 uint32_t dataOut = 0;
@@ -269,6 +281,11 @@ void Manager::platformInitialize()
 
             platformInitialized = true;
             apmlInitialized = true;
+
+            if (runtimeErrPollingSupported)
+            {
+                setFatalHarvestDelayOnServiceStart();
+            }
         }
         else
         {
@@ -307,9 +324,9 @@ void Manager::platformInitialize()
 
             setPcieErrThreshold();
 
-            lg2::info("Setting fatal harvest delay override");
-
-            setFatalHarvestDelay();
+            // 6Ah is sent once per boot after BIOS post complete: the BIOS sets
+            // its own delay during POST, and each request counts towards the
+            // CPU limit of 5 per boot.
 
             // Re-arm runtime polling timers that were cancelled during
             // control fabric error handling or host power-off. The first
@@ -617,6 +634,9 @@ void Manager::init()
                     lg2::info("Setting PCIE Error threshold");
                     setPcieErrThreshold();
 
+                    // A new boot (warm or cold): the CPU accepts overrides again
+                    // and its delay is back to the BIOS setting.
+                    resetFatalHarvestDelay();
                     lg2::info("Setting fatal harvest delay override");
                     setFatalHarvestDelay();
 
@@ -2694,10 +2714,6 @@ void Manager::runTimeErrorPolling()
     else
     {
         setPcieErrThreshold();
-
-        lg2::info("Setting fatal harvest delay override");
-
-        setFatalHarvestDelay();
     }
 }
 
@@ -2848,14 +2864,56 @@ oob_status_t Manager::setRasErrThreshold(struct run_time_threshold th)
     return ret;
 }
 
+static const char* fatalDelayStateName(int state)
+{
+    static constexpr std::array<const char*, 5> names = {
+        "notSent", "retrying", "set", "refused", "failed"};
+    return (state >= 0 && state < static_cast<int>(names.size()))
+               ? names[state]
+               : "unknown";
+}
+
+void Manager::resetFatalHarvestDelay()
+{
+    fatalDelayRetryTimer.cancel();
+    fatalDelayRetryCount = 0;
+    fatalDelayState = FatalDelayState::notSent;
+
+    std::error_code ec;
+    std::filesystem::remove(fatalDelayStateFile, ec);
+}
+
+void Manager::setFatalHarvestDelayOnServiceStart()
+{
+    // The service (re)started while the host is up. If this boot already has
+    // an outcome (recorded by an earlier instance of the service), keep it:
+    // sending again would use another of the 5 requests the CPU allows.
+    std::ifstream in(fatalDelayStateFile);
+    int state = -1;
+    if (in >> state)
+    {
+        if (state == static_cast<int>(FatalDelayState::set) ||
+            state == static_cast<int>(FatalDelayState::refused) ||
+            state == static_cast<int>(FatalDelayState::failed))
+        {
+            fatalDelayState = static_cast<FatalDelayState>(state);
+            lg2::info("Fatal harvest delay override already handled in this "
+                      "host boot ({STATE}), not sent again",
+                      "STATE", fatalDelayStateName(state));
+            return;
+        }
+    }
+
+    lg2::info("Setting fatal harvest delay override");
+    setFatalHarvestDelay();
+}
+
 void Manager::setFatalHarvestDelay(bool isRetry)
 {
-    if (isRetry == false)
+    if (!isRetry && (fatalDelayState != FatalDelayState::notSent))
     {
-        // A fresh request (service start, host state change, BIOS post
-        // complete) gets a full retry budget.
-        fatalDelayRetryTimer.cancel();
-        fatalDelayRetryCount = 0;
+        // Already sent in this host boot (or a retry is pending)
+        return;
     }
 
     amd::ras::config::Manager::AttributeValue fatalDelayEnVal =
@@ -2879,6 +2937,7 @@ void Manager::setFatalHarvestDelay(bool isRetry)
     struct ras_override_delay delayDataIn = {0, 0, 0};
     bool ackResp = false;
 
+    // PMFW refuses (and does not count) a delay below 5 minutes
     int64_t mins = *fatalHarvestDelayMins;
     if (mins >= 5 && mins <= 120)
     {
@@ -2888,74 +2947,81 @@ void Manager::setFatalHarvestDelay(bool isRetry)
     {
         delayDataIn.delay_val_override = 5; // minimum safe fallback
     }
+    const auto delayMins =
+        static_cast<uint32_t>(delayDataIn.delay_val_override);
 
+    // Only socket 0 (the master) is valid for this request
     oob_status_t ret = override_delay_reset_on_sync_flood(
         socIndex[0], delayDataIn, &ackResp);
 
-    if ((ret == OOB_SUCCESS) && (ackResp == false))
+    if ((ret == OOB_SUCCESS) && ackResp)
     {
-        // The CPU refused the override (it allows a limited number per boot).
-        // A NACK does not change on retry, so do not retry it.
-        lg2::error("Fatal harvest delay override ({MINS} mins) not "
-                   "acknowledged by the CPU. The CPU resets with its default "
-                   "delay after a syncflood",
-                   "MINS",
-                   static_cast<uint32_t>(delayDataIn.delay_val_override));
-        fatalDelayRetryTimer.cancel();
-        fatalDelayRetryCount = 0;
+        lg2::info("Fatal harvest delay override set to {MINS} mins. "
+                  "CPU will wait before resetting after syncflood. Attempt: "
+                  "{ATTEMPT}",
+                  "MINS", delayMins, "ATTEMPT", fatalDelayRetryCount + 1);
+        fatalDelayState = FatalDelayState::set;
+    }
+    else if ((ret == OOB_SUCCESS) || (ret == OOB_MAILBOX_CMD_ABORTED) ||
+             (ret == OOB_MAILBOX_INVALID_INPUT_ARGS) ||
+             (ret == OOB_MAILBOX_CMD_UNKNOWN))
+    {
+        // DataOut 0 or mailbox status 0x1: the CPU refused the request (5 per
+        // boot already used, delay below 5 minutes, or a fatal error is being
+        // handled). The answer stays the same until the host resets, so it is
+        // not retried.
+        lg2::error("Fatal harvest delay override ({MINS} mins) refused by the "
+                   "CPU: {ERR}. The CPU resets with the BIOS delay after a "
+                   "syncflood",
+                   "MINS", delayMins, "ERR", ret);
+        fatalDelayState = FatalDelayState::refused;
+    }
+    else if (fatalDelayRetryCount < fatalDelayRetryMax)
+    {
+        // Transport error (timeout, not ready): the request may not have
+        // reached the CPU. Retry later from the io loop.
+        fatalDelayRetryCount++;
+        lg2::error("Failed to send fatal harvest delay override ({MINS} mins): "
+                   "{ERR}. Retry {ATTEMPT} of {MAX} in {SEC} s",
+                   "MINS", delayMins, "ERR", ret, "ATTEMPT",
+                   fatalDelayRetryCount, "MAX", fatalDelayRetryMax, "SEC",
+                   fatalDelayRetrySecs);
+        fatalDelayState = FatalDelayState::retrying;
+        fatalDelayRetryTimer.expires_after(
+            std::chrono::seconds(fatalDelayRetrySecs));
+        fatalDelayRetryTimer.async_wait(
+            [this](const boost::system::error_code& ec) {
+                if (ec)
+                {
+                    return;
+                }
+                if ((apmlInitialized == false) || cfErrorReceived)
+                {
+                    return;
+                }
+                setFatalHarvestDelay(true);
+            });
         return;
     }
-
-    if (ret != OOB_SUCCESS)
+    else
     {
-        lg2::error(
-            "Failed to set fatal harvest delay override ({MINS} mins): {ERR}, "
-            "Ack: {ACK}, Attempt: {ATTEMPT}",
-            "MINS", static_cast<uint32_t>(delayDataIn.delay_val_override),
-            "ERR", ret, "ACK", static_cast<int>(ackResp), "ATTEMPT",
-            fatalDelayRetryCount + 1);
-
-        // PMFW can abort 6Ah (OOB_MAILBOX_CMD_ABORTED) right after POST or
-        // while the host changes state. Retry later from the io loop instead
-        // of blocking here.
-        if (fatalDelayRetryCount < fatalDelayRetryMax)
-        {
-            fatalDelayRetryCount++;
-            fatalDelayRetryTimer.expires_after(std::chrono::seconds(
-                (fatalDelayRetryCount <= fatalDelayFastRetries)
-                    ? fatalDelayFastRetrySecs
-                    : fatalDelaySlowRetrySecs));
-            fatalDelayRetryTimer.async_wait(
-                [this](const boost::system::error_code& ec) {
-                    if (ec)
-                    {
-                        return;
-                    }
-                    if ((apmlInitialized == false) || cfErrorReceived)
-                    {
-                        return;
-                    }
-                    setFatalHarvestDelay(true);
-                });
-        }
-        else
-        {
-            lg2::error("Fatal harvest delay override not set after {ATTEMPT} "
-                       "attempts. The CPU resets with its default delay after "
-                       "a syncflood",
-                       "ATTEMPT", fatalDelayRetryCount + 1);
-        }
-        return;
+        lg2::error("Fatal harvest delay override not sent after {ATTEMPT} "
+                   "attempts: {ERR}. The CPU resets with the BIOS delay after "
+                   "a syncflood",
+                   "ATTEMPT", fatalDelayRetryCount + 1, "ERR", ret);
+        fatalDelayState = FatalDelayState::failed;
     }
-
-    lg2::info("Fatal harvest delay override set to {MINS} mins. "
-              "CPU will wait before resetting after syncflood. Attempt: "
-              "{ATTEMPT}",
-              "MINS", static_cast<uint32_t>(delayDataIn.delay_val_override),
-              "ATTEMPT", fatalDelayRetryCount + 1);
 
     fatalDelayRetryTimer.cancel();
     fatalDelayRetryCount = 0;
+
+    // Record the outcome for this boot so a restart of the service does not
+    // send again
+    std::error_code ec;
+    std::filesystem::create_directories(
+        std::filesystem::path(fatalDelayStateFile).parent_path(), ec);
+    std::ofstream out(fatalDelayStateFile, std::ios::trunc);
+    out << static_cast<int>(fatalDelayState) << '\n';
 }
 
 oob_status_t Manager::setPcieErrThreshold()
