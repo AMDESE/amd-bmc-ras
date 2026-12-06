@@ -116,6 +116,25 @@ void createRecord(sdbusplus::asio::object_server& objectServer,
                   std::shared_ptr<sdbusplus::asio::connection>& systemBus,
                   const std::string&);
 
+/** @brief Checks whether a DIMM PMIC CPER file belongs to this node.
+ *
+ *  @details Matches pmic_P<socket>_DIMMs_<block>_<index>.cper. Node 0 owns
+ * every socket; node N owns socket N-1.
+ *
+ *  @param[in] filename - PMIC CPER file name.
+ *  @param[in] node - host node number to determine single or multi host.
+ *
+ *  @return true if the file is a PMIC CPER owned by the node.
+ */
+bool isPmicCperOwnedByNode(const std::string& filename,
+                           const std::string& node);
+
+/** @brief Returns the CPER file name for an index, e.g. ras-error3.cper.
+ *
+ *  @param[in] num - CPER index.
+ */
+std::string getCperFilename(size_t num);
+
 /** @brief Calculates and sets the current timestamp in the provided data
  * structure.
  *

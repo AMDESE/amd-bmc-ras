@@ -645,5 +645,59 @@ void Manager::harvestBreakEvent(uint8_t socNum)
     rcd->ErrorRecord[sectionIdx].RegisterArraySize = 32;
 }
 
+void Manager::importPmicCper(const fs::path& source,
+                             sdbusplus::asio::object_server& objectServer)
+{
+    std::unique_lock lock(harvestMutex);
+
+    const std::string slotName =
+        amd::ras::util::cper::getCperFilename(errCount);
+    const std::string nodePrefix = (node != "0") ? "node" + node + "-" : "";
+    const std::string cperFileName = nodePrefix + "pmic-" + slotName;
+    const fs::path cperFilePath = fs::path(RAS_DIR) / cperFileName;
+    std::error_code ec;
+
+    for (const auto& entry : fs::directory_iterator(RAS_DIR, ec))
+    {
+        const std::string filename = entry.path().filename().string();
+        if (filename.starts_with(nodePrefix) && filename.ends_with(slotName))
+        {
+            fs::remove(entry.path(), ec);
+        }
+    }
+
+    // PMIC_CPER_DIR may be on a different filesystem than RAS_DIR.
+    fs::rename(source, cperFilePath, ec);
+    if (ec)
+    {
+        fs::copy_file(source, cperFilePath,
+                      fs::copy_options::overwrite_existing, ec);
+        if (ec)
+        {
+            lg2::error("Failed to import PMIC CPER {SRC}: {ERROR}", "SRC",
+                       source.string(), "ERROR", ec.message());
+            return;
+        }
+        fs::remove(source, ec);
+    }
+
+    EFI_ERROR_TIME_STAMP timestamp{};
+    std::ifstream fin(cperFilePath, std::ifstream::binary);
+    fin.seekg(24);
+    if (!fin.read(reinterpret_cast<char*>(&timestamp), sizeof(timestamp)))
+    {
+        lg2::warning("Incomplete PMIC CPER file: {CPERFILE}", "CPERFILE",
+                     cperFilePath.string());
+    }
+    fin.close();
+
+    amd::ras::util::cper::exportToDBus(errCount, timestamp, objectServer,
+                                       systemBus, node);
+    amd::ras::util::cper::updateIndexFile(errCount, node);
+
+    lg2::info("Imported PMIC CPER {SRC} as {CPERFILE}", "SRC", source.string(),
+              "CPERFILE", cperFileName);
+}
+
 } // namespace ras
 } // namespace amd

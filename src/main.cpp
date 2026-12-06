@@ -2,6 +2,7 @@
 #include "base_manager.hpp"
 #include "config_manager.hpp"
 #include "pldm_manager.hpp"
+#include "pmic_cper_monitor.hpp"
 #include "utils/util.hpp"
 
 #include <boost/asio.hpp>
@@ -84,6 +85,9 @@ int main(int argc, char* argv[])
     errorMgr->init();
     errorMgr->configure();
     errorMgr->registerEventHandler();
+
+    amd::ras::pmic::CperMonitor pmicCperMonitor(io, objectServer, *errorMgr,
+                                                node);
 
     io.run();
 
