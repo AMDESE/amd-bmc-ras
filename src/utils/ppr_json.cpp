@@ -187,6 +187,49 @@ static void writeJson(const std::string& path, uint32_t repairType,
     const std::string statusPath =
         path.substr(0, path.size() - 5) + "_status.json";
     std::error_code ec;
+
+    if (repairType == pprRepairTypeBtSoft)
+    {
+        // A boot-time request is read only by fb-ipmi-oem, which records the
+        // BIOS result for the request content it served. Put the new request
+        // in place as a whole (temporary file and rename) before removing the
+        // old status, so a result recorded meanwhile for the old request is
+        // removed with it and never stands for the new one.
+        const std::string tmpPath = path + ".tmp";
+        {
+            std::ofstream ofs(tmpPath, std::ios::trunc);
+            if (!ofs.is_open())
+            {
+                lg2::error("PPR JSON: failed to open {PATH} for writing",
+                           "PATH", tmpPath);
+                return;
+            }
+            ofs << j.dump(4);
+            ofs.close();
+            if (!ofs)
+            {
+                lg2::error("PPR JSON: failed to write {PATH}", "PATH", tmpPath);
+                std::filesystem::remove(tmpPath, ec);
+                return;
+            }
+        }
+        std::filesystem::rename(tmpPath, path, ec);
+        if (ec)
+        {
+            lg2::error("PPR JSON: failed to rename {PATH}: {ERROR}", "PATH",
+                       path, "ERROR", ec.message());
+            std::filesystem::remove(tmpPath, ec);
+            return;
+        }
+        std::filesystem::remove(statusPath, ec);
+        lg2::info("PPR JSON written: {PATH} ({N} entries)", "PATH", path, "N",
+                  entries.size());
+        return;
+    }
+
+    // A runtime request: amd-bmc-ppr starts the repair when the file is
+    // closed after writing (IN_CLOSE_WRITE) and writes the status itself, so
+    // the old status is removed first and the file is written in place.
     std::filesystem::remove(statusPath, ec);
 
     // Written once per record: every close of a *_rtppr.json starts a repair
