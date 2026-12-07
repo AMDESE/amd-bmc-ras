@@ -18,7 +18,10 @@ extern "C"
 #include <phosphor-logging/lg2.hpp>
 #include <sdbusplus/bus/match.hpp>
 
+#include <array>
+#include <cstdio>
 #include <fstream>
+#include <memory>
 #include <set>
 
 constexpr size_t base16 = 16;
@@ -26,6 +29,7 @@ constexpr size_t maxByte = 0xFF;
 constexpr uint32_t badData = 0xBAADDA7A;
 constexpr size_t breakEventContext = 3;
 constexpr uint16_t breakEventBanks = 1;
+constexpr auto boardIdCommand = "/sbin/fw_printenv -n board_id 2>/dev/null";
 
 namespace amd
 {
@@ -38,8 +42,45 @@ constexpr std::string_view inventoryService =
 constexpr std::string_view inventoryInterface =
     "xyz.openbmc_project.Inventory.Item.Cpu";
 
+void Manager::loadBoardId()
+{
+    // The board ID is stored as a hex string (e.g. "87") in the u-boot
+    // environment and is reported as the Platform ID in the CPER header.
+    boardId = 0;
+
+    auto pipeCloser = [](FILE* fp) { pclose(fp); };
+    std::unique_ptr<FILE, decltype(pipeCloser)> pipe(popen(boardIdCommand, "r"),
+                                                     pipeCloser);
+    if (!pipe)
+    {
+        lg2::error("Failed to run fw_printenv to read the board ID");
+        return;
+    }
+
+    std::array<char, 32> buf{};
+    if (fgets(buf.data(), static_cast<int>(buf.size()), pipe.get()) == nullptr)
+    {
+        lg2::error("Unable to read the board ID from fw_printenv");
+        return;
+    }
+
+    try
+    {
+        boardId =
+            static_cast<uint32_t>(std::stoul(buf.data(), nullptr, base16));
+        lg2::info("Board ID = {VAL}", "VAL", lg2::hex, boardId);
+    }
+    catch (const std::exception& e)
+    {
+        lg2::error("Invalid board ID '{STR}': {ERR}", "STR", buf.data(), "ERR",
+                   e.what());
+    }
+}
+
 void Manager::getCpuSocketInfo()
 {
+    loadBoardId();
+
     // Try to copy the platform default file, throw exception if it fails
     try
     {
@@ -173,8 +214,8 @@ void Manager::getCpuSocketInfo()
 Manager::Manager(amd::ras::config::Manager& manager,
                  std::shared_ptr<sdbusplus::asio::connection>& systemBus,
                  std::string& node) :
-    errCount(0), progId(1), recordId(1), configMgr(manager), rcd(nullptr),
-    mcaPtr(nullptr), dramPtr(nullptr), pciePtr(nullptr),
+    errCount(0), boardId(0), progId(1), recordId(1), configMgr(manager),
+    rcd(nullptr), mcaPtr(nullptr), dramPtr(nullptr), pciePtr(nullptr),
     coreDebugDumpPtr(nullptr), node(node), whFamilyId(0), systemBus(systemBus)
 {}
 

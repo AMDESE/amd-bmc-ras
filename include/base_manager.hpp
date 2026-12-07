@@ -167,6 +167,13 @@ class Manager
      */
     virtual void pmfwNotReadyHandler() = 0;
 
+    /** @brief Read the board ID from the BMC environment.
+     *
+     *  @details Reads the hex board ID using "fw_printenv -n board_id" and
+     *  stores it in boardId, which is reported as the CPER Platform ID.
+     */
+    void loadBoardId();
+
     /** @brief Get the CPU socket information.
      *
      *  @details This API reads the CPU socket information such as processor
