@@ -27,6 +27,15 @@ constexpr uint32_t badData = 0xBAADDA7A;
 constexpr size_t breakEventContext = 3;
 constexpr uint16_t breakEventBanks = 1;
 
+// SBRMI::MP0OutBndMsg registers (0x80-0x87) reporting the ASP boot status.
+// Offsets of MP0OutBndMsg0 (Status) and MP0OutBndMsg1 (Error Type ID).
+constexpr size_t mp0OutBndMsg0Offset = 0;
+constexpr size_t mp0OutBndMsg1Offset = 1;
+constexpr uint8_t bootTimeErrorCode = 0xA1; // BOOT_TIME_ERROR_CODE
+constexpr uint8_t bootErrTypeIdMask = 0x1F; // MP0OutBndMsg1[4:0]
+// RasStatus[reset_ctrl_err]
+constexpr uint8_t resetCtrlErrBit = 0x4;
+
 namespace amd
 {
 namespace ras
@@ -226,6 +235,8 @@ void Manager::applyPmfwStatus(bool ready)
 {
     if (ready)
     {
+        // PMFW ready is signaled once the host is up, i.e. the boot succeeded
+        clearBootTimeRecoveryCounter();
         pmfwReadyHandler();
     }
     else
@@ -571,10 +582,134 @@ void Manager::processMcaBankSignatures(size_t sectionIdx, uint16_t numBanks)
     }
 }
 
+void Manager::clearBootTimeRecoveryCounter()
+{
+    uint32_t prev = bootTimeRecoveryAttempts.exchange(0);
+    if (prev != 0)
+    {
+        lg2::info("PMFW is ready, host booted successfully. Boot-time error "
+                  "recovery counter cleared (was {COUNT})",
+                  "COUNT", prev);
+    }
+}
+
+bool Manager::isBootTimeError(uint8_t socNum, uint8_t& errTypeId)
+{
+    // MP0OutBndMsg0/1 are read once by harvestBreakEvent() and cached here
+    auto it = breakEventStatus.find(socNum);
+    if (it == breakEventStatus.end())
+    {
+        lg2::error("Socket {SOC}: MP0OutBndMsg status was not harvested", "SOC",
+                   socNum);
+        return false;
+    }
+
+    const BreakEventStatus status = it->second;
+    breakEventStatus.erase(it);
+
+    if (!status.msg0.has_value())
+    {
+        return false;
+    }
+
+    lg2::info("Socket {SOC}: MP0OutBndMsg0 = {VAL}", "SOC", socNum, "VAL",
+              lg2::hex, *status.msg0);
+
+    if (*status.msg0 != bootTimeErrorCode)
+    {
+        return false;
+    }
+
+    errTypeId =
+        status.msg1.has_value() ? (*status.msg1 & bootErrTypeIdMask) : 0;
+
+    lg2::error(
+        "Socket {SOC}: Boot-time fatal error reported by ASP. Error Type ID: {ID}",
+        "SOC", socNum, "ID", lg2::hex, errTypeId);
+    return true;
+}
+
+uint32_t Manager::getBootTimeRecoveryLimit()
+{
+    constexpr int64_t defaultLimit = 1;
+
+    try
+    {
+        auto value = configMgr.getAttribute("BootTimeErrorRecoveryCount");
+        if (const auto* limit = std::get_if<int64_t>(&value))
+        {
+            if (*limit >= 0)
+            {
+                return static_cast<uint32_t>(*limit);
+            }
+        }
+    }
+    catch (const std::exception& e)
+    {
+        lg2::debug("BootTimeErrorRecoveryCount not available, using default");
+    }
+
+    return static_cast<uint32_t>(defaultLimit);
+}
+
+void Manager::executeRecoveryAction(uint8_t rasStatus, uint8_t socNum)
+{
+    amd::ras::config::Manager::AttributeValue resetSignalVal =
+        configMgr.getAttribute("ResetSignalType");
+    std::string* resetSignal = std::get_if<std::string>(&resetSignalVal);
+
+    amd::ras::config::Manager::AttributeValue systemRecoveryVal =
+        configMgr.getAttribute("SystemRecoveryMode");
+    std::string* systemRecovery = std::get_if<std::string>(&systemRecoveryVal);
+
+    // Boot-time error recovery applies only when RasStatus[reset_ctrl_err]
+    // is set and the recovery policy allows resetting the system.
+    uint8_t errTypeId = 0;
+    if ((rasStatus & resetCtrlErrBit) && systemRecovery != nullptr &&
+        resetSignal != nullptr && *systemRecovery != "NO_RESET" &&
+        isBootTimeError(socNum, errTypeId))
+    {
+        const uint32_t limit = getBootTimeRecoveryLimit();
+        const uint32_t attempts = bootTimeRecoveryAttempts.load();
+
+        if (attempts < limit)
+        {
+            bootTimeRecoveryAttempts.store(attempts + 1);
+
+            std::string msg = std::format(
+                "Boot-time error (Error Type ID 0x{:x}) detected. Triggering "
+                "cold reset to recover (attempt {} of {}).",
+                errTypeId, attempts + 1, limit);
+            sd_journal_send("MESSAGE=%s", msg.c_str(), "PRIORITY=%i", LOG_ERR,
+                            "REDFISH_MESSAGE_ID=%s", "OpenBMC.0.1.CPUError",
+                            "REDFISH_MESSAGE_ARGS=%s", msg.c_str(), NULL);
+
+            amd::ras::util::triggerColdReset(node, resetSignal);
+        }
+        else
+        {
+            std::string msg = std::format(
+                "Boot-time error (Error Type ID 0x{:x}) persists after {} "
+                "recovery attempt(s). Stopping recovery.",
+                errTypeId, attempts);
+            sd_journal_send("MESSAGE=%s", msg.c_str(), "PRIORITY=%i", LOG_ERR,
+                            "REDFISH_MESSAGE_ID=%s", "OpenBMC.0.1.CPUError",
+                            "REDFISH_MESSAGE_ARGS=%s", msg.c_str(), NULL);
+        }
+        return;
+    }
+
+    amd::ras::util::rasRecoveryAction(node, rasStatus, systemRecovery,
+                                      resetSignal);
+}
+
 void Manager::harvestBreakEvent(uint8_t socNum)
 {
     constexpr uint8_t baseReg = 0x80;
     constexpr size_t regCount = 8;
+
+    // Drop any stale boot status from a previous event on this socket
+    breakEventStatus.erase(socNum);
 
     size_t sectionIdx = 0;
     if (!toLogicalIndex(socNum, sectionIdx))
@@ -606,6 +741,8 @@ void Manager::harvestBreakEvent(uint8_t socNum)
         std::strncpy(rcd->SectionDescriptor[section].FruString, "SmnError", 19);
         rcd->SectionDescriptor[section].FruString[19] = '\0';
     }
+
+    BreakEventStatus status;
 
     for (size_t offset = 0; offset < regCount; ++offset)
     {
@@ -639,7 +776,20 @@ void Manager::harvestBreakEvent(uint8_t socNum)
 
         rcd->ErrorRecord[sectionIdx].CrashDumpData[0].McaData[offset] =
             regValue;
+
+        if (offset == mp0OutBndMsg0Offset)
+        {
+            status.msg0 = regValue;
+        }
+        else if (offset == mp0OutBndMsg1Offset)
+        {
+            status.msg1 = regValue;
+        }
     }
+
+    // Cache the boot status so that the recovery action can decode it
+    // without reading the registers again.
+    breakEventStatus[socNum] = status;
 
     // Keep break-event records aligned with existing APML/PLDM CPER format.
     rcd->ErrorRecord[sectionIdx].RegisterArraySize = 32;

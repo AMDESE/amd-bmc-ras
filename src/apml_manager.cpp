@@ -2837,18 +2837,7 @@ bool Manager::decodeInterrupt(uint8_t socNum, uint32_t src)
         }
         if (recoveryAction == true)
         {
-            amd::ras::config::Manager::AttributeValue ResetSignalVal =
-                configMgr.getAttribute("ResetSignalType");
-            std::string* resetSignal =
-                std::get_if<std::string>(&ResetSignalVal);
-
-            amd::ras::config::Manager::AttributeValue SystemRecoveryVal =
-                configMgr.getAttribute("SystemRecoveryMode");
-            std::string* systemRecovery =
-                std::get_if<std::string>(&SystemRecoveryVal);
-
-            amd::ras::util::rasRecoveryAction(node, (uint8_t)src,
-                                              systemRecovery, resetSignal);
+            executeRecoveryAction(static_cast<uint8_t>(src), socNum);
         }
 
         cleanupFatalCperRecord();
@@ -3313,19 +3302,7 @@ bool Manager::decodeInterrupt(uint8_t socNum)
                 }
                 if (recoveryAction == true)
                 {
-                    amd::ras::config::Manager::AttributeValue ResetSignalVal =
-                        configMgr.getAttribute("ResetSignalType");
-                    std::string* resetSignal =
-                        std::get_if<std::string>(&ResetSignalVal);
-
-                    amd::ras::config::Manager::AttributeValue
-                        SystemRecoveryVal =
-                            configMgr.getAttribute("SystemRecoveryMode");
-                    std::string* systemRecovery =
-                        std::get_if<std::string>(&SystemRecoveryVal);
-
-                    amd::ras::util::rasRecoveryAction(node, buf, systemRecovery,
-                                                      resetSignal);
+                    executeRecoveryAction(buf, socNum);
                 }
 
                 cleanupFatalCperRecord();
