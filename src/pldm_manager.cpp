@@ -35,6 +35,12 @@ namespace pldm
 constexpr uint32_t badData = 0xBAADDA7A;
 constexpr uint8_t sysMgmtCtrlErr = 0x4;
 constexpr uint8_t cfError = 0x6;
+
+// While PMFW is not serving RMI commands, retry the platform initialization
+// every platformInitRetrySec seconds, and log the failure only once every
+// platformInitLogInterval attempts.
+constexpr int64_t platformInitRetrySec = 1;
+constexpr size_t platformInitLogInterval = 60;
 constexpr uint8_t sbrmiControlRegister = 0x1;
 constexpr size_t mcaStatusLoOffset = 8;
 constexpr size_t mcaStatusHiOffset = 12;
@@ -165,34 +171,89 @@ void Manager::onHostStateChanged(bool hostOff)
 {
     pldmInitialized = false;
 
-    if (!hostOff)
+    if (hostOff)
+    {
+        // Nothing to initialize while the host is off
+        cancelPlatformInitRetry();
+    }
+    else
     {
         lg2::info("Current host state monitor changed");
         platformInitialize();
     }
 }
 
+void Manager::cancelPlatformInitRetry()
+{
+    if (platformInitRetryTimer != nullptr)
+    {
+        platformInitRetryTimer->cancel();
+        platformInitRetryTimer.reset();
+    }
+}
+
+void Manager::schedulePlatformInitRetry()
+{
+    cancelPlatformInitRetry();
+
+    platformInitRetryTimer = std::make_unique<boost::asio::steady_timer>(
+        io, std::chrono::seconds(platformInitRetrySec));
+    platformInitRetryTimer->async_wait(
+        [this](const boost::system::error_code& ec) {
+            if (ec)
+            {
+                if (ec != boost::asio::error::operation_aborted)
+                {
+                    lg2::error("Platform init retry timer error: {MSG}", "MSG",
+                               ec.message().c_str());
+                }
+                return;
+            }
+
+            try
+            {
+                platformInitialize();
+            }
+            catch (const std::exception& e)
+            {
+                lg2::error("Platform initialization failed: {ERROR}", "ERROR",
+                           e.what());
+            }
+        });
+}
+
 void Manager::platformInitialize()
 {
-    lg2::info("Initializing Platform over PLDM transport");
+    if ((platformInitAttempts % platformInitLogInterval) == 0)
+    {
+        lg2::info("Initializing Platform over PLDM transport");
+    }
     oob_status_t ret = OOB_MAILBOX_CMD_UNKNOWN;
     struct processor_info platInfo[1];
 
     if (platformInitialized == false)
     {
-        while (ret != OOB_SUCCESS)
-        {
-            uint8_t socNum = 0;
-            ret = esmi_get_processor_info(socNum, platInfo);
+        // A single, non-blocking attempt. This runs on the io_context thread,
+        // so it must not wait for PMFW to answer: a retry loop here would
+        // stop the RAS alert handling. Retry from a timer instead.
+        uint8_t socNum = 0;
+        ret = esmi_get_processor_info(socNum, platInfo);
 
-            if (ret == OOB_SUCCESS)
+        if (ret != OOB_SUCCESS)
+        {
+            if ((platformInitAttempts % platformInitLogInterval) == 0)
             {
-                familyId = platInfo->family;
-                break;
+                lg2::error("Failed to get processor info. RET: {RET}. Will "
+                           "retry (attempt {ATTEMPT})",
+                           "RET", ret, "ATTEMPT", platformInitAttempts + 1);
             }
-            lg2::error("Failed to get processor info. RET: {RET}", "RET", ret);
-            sleep(1);
+            platformInitAttempts++;
+            schedulePlatformInitRetry();
+            return;
         }
+
+        platformInitAttempts = 0;
+        familyId = platInfo->family;
 
         if ((platInfo->family == whFamilyId) &&
             (std::find(whModels.begin(), whModels.end(), platInfo->model) !=
@@ -550,8 +611,9 @@ void Manager::pmfwReadyHandler()
 
 void Manager::pmfwNotReadyHandler()
 {
-    // Mark PLDM/platform uninitialized.
+    // Mark PLDM/platform uninitialized and stop any pending retry.
     pldmInitialized = false;
+    cancelPlatformInitRetry();
 }
 
 void Manager::configure()
