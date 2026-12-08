@@ -108,6 +108,19 @@ class Manager : public amd::ras::Manager
     bool pmfwRuntimeReady;
     bool platformInitialized;
     bool runtimeErrPollingSupported;
+    /** @brief PMFW ready was signaled and the initialization is not
+     *  cancelled. Gates the retry timer. */
+    bool pmfwReadyRequested{false};
+    /** @brief Consecutive failed platformInitialize() attempts, used to
+     *  throttle logging. */
+    size_t platformInitAttempts{0};
+    /** @brief Timer that retries platformInitialize() while PMFW is not
+     *  serving RMI commands. */
+    std::unique_ptr<boost::asio::steady_timer> platformInitRetryTimer;
+    /** @brief Timer that retries the early SBRMI alert unmask. */
+    std::unique_ptr<boost::asio::steady_timer> unmaskRetryTimer;
+    /** @brief Consecutive early unmask attempts, used to throttle logging. */
+    size_t unmaskAttempts{0};
     /** @brief Per-socket latch for reset-driving RAS errors.
      *
      *  @details Latched when a control fabric reset-control error or fatal
@@ -192,6 +205,21 @@ class Manager : public amd::ras::Manager
      *  Deferred until PMFW is ready.
      */
     void pmfwReadyHandler() override;
+
+    /** @brief Run the PMFW-dependent initialization without blocking.
+     *
+     *  @details Makes one platformInitialize() attempt. If PMFW is not yet
+     *  serving RMI commands, a retry is scheduled on the io_context so the
+     *  RAS alert handling keeps running. When it succeeds, the CPUIDs are
+     *  read.
+     */
+    void initializeWhenReady();
+
+    /** @brief Cancel a pending platform initialization retry. */
+    void cancelPlatformInitRetry();
+
+    /** @brief Read the CPUID of every configured socket. */
+    void readCpuIds();
 
     /** @brief Handle the transition to the PMFW-not-ready state.
      *
@@ -300,6 +328,36 @@ class Manager : public amd::ras::Manager
      */
     void clearSbrmiAlertMask(uint8_t socNum);
 
+    /** @brief Clear only the SBRMI control register alert mask bit.
+     *
+     *  @details Read-modify-write of the SBRMI control register to unmask
+     *  APML_ALERT_L. Unlike clearSbrmiAlertMask(), it does not clear the
+     *  alert status registers, so a latched error is preserved.
+     *
+     *  @param[in] socNum - Socket number of the processor.
+     *  @param[in] attempts - Number of read attempts, one second apart.
+     *  @param[in] logFailure - Log read failures (false to keep quiet while
+     *  retrying).
+     *
+     *  @return true if the mask was cleared, false otherwise.
+     */
+    bool unmaskSbrmiAlert(uint8_t socNum, size_t attempts,
+                          bool logFailure = true);
+
+    /** @brief Cancel a pending early unmask retry. */
+    void cancelUnmaskRetry();
+
+    /** @brief Unmask APML_ALERT_L on all sockets without waiting for PMFW.
+     *
+     *  @details A quick attempt per socket, retried from a timer until all
+     *  sockets are unmasked, so boot-time errors raised before PMFW is ready
+     *  (or when it never becomes ready) are delivered. Called at service
+     *  start and when the host is powered on. The retry stops when all sockets
+     *  are unmasked or the host powers off. The full clearSbrmiAlertMask()
+     * sequence still runs once PMFW is ready.
+     */
+    void unmaskSbrmiAlertEarly();
+
     /** @brief Called when the host power state changes.
      *
      *  @details Performs APML-specific actions on host state transitions,
@@ -316,8 +374,14 @@ class Manager : public amd::ras::Manager
      *  Block ID's are selected based on the platform that needs to be
      *  harvested during a crashdump. It also invokes
      *  clearSbrmiAlertMask() API to clear Sbrmi::AlertMask bit
+     *
+     *  Makes a single, non-blocking attempt to read the processor info. It
+     *  must not wait for PMFW, as it runs on the io_context thread.
+     *
+     *  @return true if the platform is initialized, false if the processor
+     *  did not answer yet and the caller should retry later.
      */
-    void platformInitialize();
+    bool platformInitialize();
 
     /** @brief decodes the APML_ALERT_L assertion cause by checking
      *  RAS status register.

@@ -105,6 +105,10 @@ class Manager : public amd::ras::Manager
     bool pldmInitialized;
     // Indicates whether the platform-specific setup is complete
     bool platformInitialized;
+    // Consecutive failed platformInitialize() attempts (log throttling)
+    size_t platformInitAttempts{0};
+    // Timer that retries platformInitialize() while PMFW is not ready
+    std::unique_ptr<boost::asio::steady_timer> platformInitRetryTimer;
     // Indicates whether runtime errors are supported for PLDM
     bool runtimeErrSupported;
 
@@ -135,6 +139,16 @@ class Manager : public amd::ras::Manager
      *  error reporting.
      */
     void platformInitialize();
+
+    /** @brief Retry platformInitialize() later from the io_context.
+     *
+     *  @details Used while PMFW is not serving RMI commands, so waiting for
+     *  it never blocks the RAS event handling.
+     */
+    void schedulePlatformInitRetry();
+
+    /** @brief Cancel a pending platform initialization retry. */
+    void cancelPlatformInitRetry();
 
     /** @brief Handle the transition to the PMFW-ready state.
      *
