@@ -7,7 +7,10 @@
 #include <sdbusplus/bus/match.hpp>
 
 #include <algorithm>
+#include <atomic>
+#include <map>
 #include <mutex>
+#include <optional>
 
 constexpr size_t socket1 = 1;
 constexpr size_t socket2 = 2;
@@ -121,6 +124,67 @@ class Manager
 
     /** @brief D-Bus match rule for the host state PropertiesChanged signal. */
     std::unique_ptr<sdbusplus::bus::match_t> hostStateMatch;
+
+    /** @brief Clear the boot-time error recovery counter.
+     *
+     *  @details Called when the PMFW ready signal is received, which is sent
+     *  once the host is up (successful boot).
+     */
+    void clearBootTimeRecoveryCounter();
+
+    /** @brief Number of boot-time error recovery resets already attempted
+     *  since the last successful boot (PMFW ready).
+     */
+    std::atomic<uint32_t> bootTimeRecoveryAttempts{0};
+
+    /** @brief ASP boot status registers captured by harvestBreakEvent(). */
+    struct BreakEventStatus
+    {
+        std::optional<uint8_t> msg0; //!< SBRMI::MP0OutBndMsg0 (0x80)
+        std::optional<uint8_t> msg1; //!< SBRMI::MP0OutBndMsg1 (0x81)
+    };
+
+    /** @brief Boot status of the last break event, keyed by socket number. */
+    std::map<uint8_t, BreakEventStatus> breakEventStatus;
+
+    /** @brief Check whether the ASP reports a boot-time fatal error.
+     *
+     *  @details Decodes SBRMI::MP0OutBndMsg0 as captured by
+     *  harvestBreakEvent(), without reading the registers again. A value of
+     *  0xA1 (BOOT_TIME_ERROR_CODE) indicates a boot-time fatal error. The
+     *  cached entry for the socket is consumed.
+     *
+     *  @param[in] socNum - Socket that signaled RasStatus[reset_ctrl_err].
+     *  @param[out] errTypeId - Error Type ID (MP0OutBndMsg1[4:0]) of the
+     *  boot-time error, valid only when true is returned.
+     *
+     *  @return true if a boot-time error code was found.
+     */
+    bool isBootTimeError(uint8_t socNum, uint8_t& errTypeId);
+
+    /** @brief Get the configured boot-time error recovery limit.
+     *
+     *  @details Reads BootTimeErrorRecoveryCount from ras_config.json.
+     *  Defaults to 1 if the attribute is missing or invalid.
+     *
+     *  @return Maximum number of recovery resets for consecutive boot-time
+     *  errors.
+     */
+    uint32_t getBootTimeRecoveryLimit();
+
+    /** @brief Execute the RAS recovery action for a fatal error.
+     *
+     *  @details Wraps amd::ras::util::rasRecoveryAction(). If
+     *  RasStatus[reset_ctrl_err] is set and the ASP reports a boot-time
+     *  error (MP0OutBndMsg0 == 0xA1), a cold reset is attempted at most
+     *  BootTimeErrorRecoveryCount times until the next successful boot. When
+     *  the limit is reached the error is logged and recovery is stopped to
+     *  avoid a reset loop. Otherwise the normal recovery policy applies.
+     *
+     *  @param[in] rasStatus - RasStatus byte describing the error.
+     *  @param[in] socNum - Socket that signaled the error.
+     */
+    void executeRecoveryAction(uint8_t rasStatus, uint8_t socNum);
 
     /** @brief Subscribe to the PMFW status signal from amd-host-manager.
      *
