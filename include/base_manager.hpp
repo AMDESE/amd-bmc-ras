@@ -4,9 +4,11 @@
 #include "oem_cper.hpp"
 
 #include <sdbusplus/asio/connection.hpp>
+#include <sdbusplus/asio/object_server.hpp>
 #include <sdbusplus/bus/match.hpp>
 
 #include <algorithm>
+#include <filesystem>
 #include <mutex>
 
 constexpr size_t socket1 = 1;
@@ -84,6 +86,9 @@ class Manager
      */
     virtual void registerEventHandler() = 0;
 
+    /** @brief Registers ImportPmicCper and imports leftover PMIC CPERs. */
+    void registerPmicCperImport(sdbusplus::asio::object_server& objectServer);
+
   protected:
     size_t errCount;
     size_t cpuCount;
@@ -108,6 +113,10 @@ class Manager
     std::vector<uint8_t> blockId;
     std::mutex harvestMutex;
     bool fatalDescriptorsInitialized = false;
+
+    /** @brief Moves a PMIC CPER into the next crashdump slot. */
+    bool importPmicCper(const std::filesystem::path& source,
+                        sdbusplus::asio::object_server& objectServer);
 
     /** @brief Shared D-Bus system bus connection.
      *

@@ -17,8 +17,10 @@ extern "C"
 #include <nlohmann/json.hpp>
 #include <phosphor-logging/lg2.hpp>
 #include <sdbusplus/bus/match.hpp>
+#include <xyz/openbmc_project/Common/error.hpp>
 
 #include <fstream>
+#include <regex>
 #include <set>
 
 constexpr size_t base16 = 16;
@@ -643,6 +645,131 @@ void Manager::harvestBreakEvent(uint8_t socNum)
 
     // Keep break-event records aligned with existing APML/PLDM CPER format.
     rcd->ErrorRecord[sectionIdx].RegisterArraySize = 32;
+}
+
+constexpr auto pmicCperDir = "/var/lib/amd-health-mgr/";
+
+// Node 0 owns every socket; node N owns socket N-1.
+static bool isPmicCperOwnedByNode(const std::string& filename,
+                                  const std::string& node)
+{
+    static const std::regex pattern(
+        "pmic_P([[:digit:]]+)_DIMMs_[[:alnum:]]+_[[:digit:]]+\\.cper");
+    std::smatch match;
+    return std::regex_match(filename, match, pattern) &&
+           (node == "0" || std::stoul(match.str(1)) == std::stoul(node) - 1);
+}
+
+void Manager::registerPmicCperImport(
+    sdbusplus::asio::object_server& objectServer)
+{
+    using sdbusplus::xyz::openbmc_project::Common::Error::InternalFailure;
+    using sdbusplus::xyz::openbmc_project::Common::Error::InvalidArgument;
+
+    auto iface = objectServer.add_interface(amd::ras::config::objectPath,
+                                            "com.amd.RAS.PmicCper");
+
+    // Bare file names only, so callers cannot make us move arbitrary files.
+    iface->register_method(
+        "ImportPmicCper", [this, &objectServer](const std::string& filename) {
+            const fs::path source = fs::path(pmicCperDir) / filename;
+            std::error_code ec;
+
+            if (!isPmicCperOwnedByNode(filename, node) ||
+                !fs::is_regular_file(source, ec))
+            {
+                lg2::error("Rejected PMIC CPER import request: {FILE}", "FILE",
+                           filename);
+                throw InvalidArgument();
+            }
+            if (!importPmicCper(source, objectServer))
+            {
+                throw InternalFailure();
+            }
+        });
+    iface->initialize();
+
+    // Import CPERs written while the service was down, oldest first.
+    std::vector<fs::directory_entry> pending;
+    std::error_code ec;
+    for (const auto& entry : fs::directory_iterator(pmicCperDir, ec))
+    {
+        if (entry.is_regular_file(ec) &&
+            isPmicCperOwnedByNode(entry.path().filename().string(), node))
+        {
+            pending.push_back(entry);
+        }
+    }
+    std::ranges::sort(pending, {}, [](const auto& entry) {
+        std::error_code timeEc;
+        return entry.last_write_time(timeEc);
+    });
+    for (const auto& entry : pending)
+    {
+        importPmicCper(entry.path(), objectServer);
+    }
+}
+
+bool Manager::importPmicCper(const fs::path& source,
+                             sdbusplus::asio::object_server& objectServer)
+{
+    std::unique_lock lock(harvestMutex);
+
+    EFI_ERROR_TIME_STAMP timestamp{};
+    {
+        std::ifstream fin(source, std::ifstream::binary);
+        fin.seekg(24);
+        if (!fin.read(reinterpret_cast<char*>(&timestamp), sizeof(timestamp)))
+        {
+            lg2::error("Incomplete PMIC CPER file: {CPERFILE}", "CPERFILE",
+                       source.string());
+            return false;
+        }
+    }
+
+    const std::string slotName =
+        "ras-error" + std::to_string(errCount) + ".cper";
+    const std::string nodePrefix = (node != "0") ? "node" + node + "-" : "";
+    const std::string cperFileName = nodePrefix + "pmic-" + slotName;
+    const fs::path cperFilePath = fs::path(RAS_DIR) / cperFileName;
+    std::error_code ec;
+
+    // Drop whichever CPER (CPU or PMIC) currently holds this slot.
+    for (const auto& entry : fs::directory_iterator(RAS_DIR, ec))
+    {
+        const std::string filename = entry.path().filename().string();
+        if (filename.starts_with(nodePrefix) && filename.ends_with(slotName))
+        {
+            fs::remove(entry.path(), ec);
+        }
+    }
+
+    // Fall back to copy + remove if the directories are on different mounts.
+    fs::rename(source, cperFilePath, ec);
+    if (ec)
+    {
+        fs::copy_file(source, cperFilePath,
+                      fs::copy_options::overwrite_existing, ec);
+        if (ec)
+        {
+            lg2::error("Failed to import PMIC CPER {SRC}: {ERROR}", "SRC",
+                       source.string(), "ERROR", ec.message());
+            return false;
+        }
+        if (!fs::remove(source, ec))
+        {
+            lg2::error("Failed to remove imported PMIC CPER {SRC}", "SRC",
+                       source.string());
+        }
+    }
+
+    amd::ras::util::cper::exportToDBus(errCount, timestamp, objectServer,
+                                       systemBus, node);
+    amd::ras::util::cper::updateIndexFile(errCount, node);
+
+    lg2::info("Imported PMIC CPER {SRC} as {CPERFILE}", "SRC", source.string(),
+              "CPERFILE", cperFileName);
+    return true;
 }
 
 } // namespace ras
