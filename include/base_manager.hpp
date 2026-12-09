@@ -4,9 +4,11 @@
 #include "oem_cper.hpp"
 
 #include <sdbusplus/asio/connection.hpp>
+#include <sdbusplus/asio/object_server.hpp>
 #include <sdbusplus/bus/match.hpp>
 
 #include <algorithm>
+#include <filesystem>
 #include <mutex>
 
 constexpr size_t socket1 = 1;
@@ -83,6 +85,18 @@ class Manager
      *
      */
     virtual void registerEventHandler() = 0;
+
+    /** @brief Imports a DIMM PMIC CPER file into the crashdump rotation.
+     *
+     *  @details Moves the file into RAS_DIR under the next CPER index, so it
+     *  shares the 0-9 slots and the index file with the CPU CPERs, and
+     *  exports it to D-Bus.
+     *
+     *  @param[in] source - PMIC CPER file written by dimm-pmic-data.sh.
+     *  @param[in] objectServer - The D-Bus object server.
+     */
+    void importPmicCper(const std::filesystem::path& source,
+                        sdbusplus::asio::object_server& objectServer);
 
   protected:
     size_t errCount;

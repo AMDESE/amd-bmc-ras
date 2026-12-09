@@ -12,6 +12,7 @@ src_platform_default_file = get_option('src_platform_default_file')
 src_config_file = get_option('src_config_file')
 ras_dir = get_option('ras_dir')
 index_file = get_option('index_file')
+pmic_cper_dir = get_option('pmic_cper_dir')
 
 cpp_args = [
     '-DCONFIG_FILE="' + config_file + '"',
@@ -21,6 +22,7 @@ cpp_args = [
     '-DINDEX_FILE="' + index_file + '"',
     '-DSRC_CONFIG_FILE="' + src_config_file + '"',
     '-DRAS_DIR="' + ras_dir + '"',
+    '-DPMIC_CPER_DIR="' + pmic_cper_dir + '"',
     '-DAPML',
 ]
 
@@ -62,6 +64,7 @@ sources = [
     'src/utils/util.cpp',
     'src/utils/cper.cpp',
     'src/crashdump_manager.cpp',
+    'src/pmic_cper_monitor.cpp',
 ]
 
 executable(

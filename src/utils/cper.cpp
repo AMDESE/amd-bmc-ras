@@ -209,6 +209,14 @@ void createIndexFile(size_t& errCount, const std::string& node)
     }
 }
 
+// PMIC CPER files are written by dimm-pmic-data.sh (meta-amd amd-dimm).
+// Their header timestamp is BCD encoded and Century holds the leading year
+// digits (e.g. 0x20 for 2026), unlike the binary timestamps written here.
+static uint8_t bcdToBin(uint8_t value)
+{
+    return static_cast<uint8_t>(((value >> 4) * 10) + (value & 0x0F));
+}
+
 void exportToDBus(size_t num, const EFI_ERROR_TIME_STAMP& TimeStampStr,
                   sdbusplus::asio::object_server& objectServer,
                   std::shared_ptr<sdbusplus::asio::connection>& systemBus,
@@ -227,8 +235,19 @@ void exportToDBus(size_t num, const EFI_ERROR_TIME_STAMP& TimeStampStr,
     // For example: 2022-07-19T14:13:47Z
     const EFI_ERROR_TIME_STAMP& t = TimeStampStr;
     char timestamp[30];
-    sprintf(timestamp, "%d-%d-%dT%d:%d:%dZ", (t.Century - 1) * hundred + t.Year,
-            t.Month, t.Day, t.Hours, t.Minutes, t.Seconds);
+    if (filename.find("pmic-") != std::string::npos)
+    {
+        sprintf(timestamp, "%d-%d-%dT%d:%d:%dZ",
+                bcdToBin(t.Century) * hundred + bcdToBin(t.Year),
+                bcdToBin(t.Month), bcdToBin(t.Day), bcdToBin(t.Hours),
+                bcdToBin(t.Minutes), bcdToBin(t.Seconds));
+    }
+    else
+    {
+        sprintf(timestamp, "%d-%d-%dT%d:%d:%dZ",
+                (t.Century - 1) * hundred + t.Year, t.Month, t.Day, t.Hours,
+                t.Minutes, t.Seconds);
+    }
 
     // Create crashdump DBus instance
     const std::string dbusPath =
@@ -309,6 +328,23 @@ void createRecord(sdbusplus::asio::object_server& objectServer,
 void deleteCrashdumpInterface()
 {
     managers.clear();
+}
+
+bool isPmicCperOwnedByNode(const std::string& filename, const std::string& node)
+{
+    static const std::regex pattern(
+        "pmic_P([[:digit:]]+)_DIMMs_[[:alnum:]]+_[[:digit:]]+\\.cper");
+    std::smatch match;
+
+    if (!std::regex_match(filename, match, pattern))
+    {
+        return false;
+    }
+    if (node == "0")
+    {
+        return true;
+    }
+    return std::stoul(match.str(singleBit)) == std::stoul(node) - 1;
 }
 
 void dumpProcessorError(const std::shared_ptr<FatalCperRecord>& fatalPtr,
