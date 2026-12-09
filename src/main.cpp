@@ -84,6 +84,7 @@ int main(int argc, char* argv[])
     errorMgr->init();
     errorMgr->configure();
     errorMgr->registerEventHandler();
+    errorMgr->registerPmicCperImport(objectServer);
 
     io.run();
 

@@ -227,8 +227,12 @@ void exportToDBus(size_t num, const EFI_ERROR_TIME_STAMP& TimeStampStr,
     // For example: 2022-07-19T14:13:47Z
     const EFI_ERROR_TIME_STAMP& t = TimeStampStr;
     char timestamp[30];
-    sprintf(timestamp, "%d-%d-%dT%d:%d:%dZ", (t.Century - 1) * hundred + t.Year,
-            t.Month, t.Day, t.Hours, t.Minutes, t.Seconds);
+    // PMIC CPERs use BCD fields, with Century holding the leading year digits.
+    const bool bcd = filename.find("pmic-") != std::string::npos;
+    auto f = [bcd](uint8_t v) { return bcd ? (v >> 4) * 10 + (v & 0x0F) : v; };
+    sprintf(timestamp, "%d-%d-%dT%d:%d:%dZ",
+            (bcd ? f(t.Century) : t.Century - 1) * hundred + f(t.Year),
+            f(t.Month), f(t.Day), f(t.Hours), f(t.Minutes), f(t.Seconds));
 
     // Create crashdump DBus instance
     const std::string dbusPath =
