@@ -133,3 +133,28 @@ struct CoreDebugDumpCperRecord
     EFI_ERROR_SECTION_DESCRIPTOR* SectionDescriptor;
     CoreDebugDumpSection* DebugDumpSection;
 } __attribute__((packed));
+
+constexpr size_t pmicFaultRegCount = 8;
+constexpr size_t pmicPersistentLogLen = 30;
+
+// AMD DDR5 PMIC error section (non-standard, 54 bytes).
+struct PmicErrorSection
+{
+    uint32_t SectionVersion;
+    uint32_t SectionLength;
+    uint32_t ValidBits;
+    uint8_t SocketId;
+    uint8_t ChannelId;
+    uint8_t DimmSlot;
+    uint8_t PmicIndex;
+    uint8_t FaultStatus[pmicFaultRegCount];
+    uint8_t PersistentLogs[pmicPersistentLogLen];
+} __attribute__((packed));
+static_assert(sizeof(PmicErrorSection) == 54);
+
+struct PmicCperRecord
+{
+    EFI_COMMON_ERROR_RECORD_HEADER Header;
+    EFI_ERROR_SECTION_DESCRIPTOR SectionDescriptor;
+    PmicErrorSection ErrorSection;
+} __attribute__((packed));

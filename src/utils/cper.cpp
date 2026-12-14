@@ -95,6 +95,18 @@ EFI_GUID gEfiEventNotificationTypeCoreDebugDumpGuid = {
     0x434B,
     {0xBD, 0xD8, 0x54, 0x69, 0x9B, 0x7B, 0xEC, 0x81}};
 
+EFI_GUID gEfiEventNotificationTypePmicGuid = {
+    0x3F7C2A1E,
+    0x8D5B,
+    0x4C91,
+    {0x9A, 0x2F, 0x6E, 0x7B, 0x4D, 0x1C, 0x0A, 0x8F}};
+
+EFI_GUID gEfiPmicErrorSectionGuid = {
+    0xA7C9D4F2,
+    0x6E3B,
+    0x4B91,
+    {0x9A, 0x2F, 0xC8, 0x71, 0x5D, 0xE4, 0x13, 0x6B}};
+
 std::mutex indexFileMtx;
 
 std::map<int, std::unique_ptr<CrashdumpInterface>> managers;
@@ -227,8 +239,12 @@ void exportToDBus(size_t num, const EFI_ERROR_TIME_STAMP& TimeStampStr,
     // For example: 2022-07-19T14:13:47Z
     const EFI_ERROR_TIME_STAMP& t = TimeStampStr;
     char timestamp[30];
-    sprintf(timestamp, "%d-%d-%dT%d:%d:%dZ", (t.Century - 1) * hundred + t.Year,
-            t.Month, t.Day, t.Hours, t.Minutes, t.Seconds);
+    // PMIC CPERs use UEFI BCD fields, with Century holding the leading digits.
+    const bool bcd = filename.find("pmic-") != std::string::npos;
+    auto f = [bcd](uint8_t v) { return bcd ? (v >> 4) * 10 + (v & 0x0F) : v; };
+    sprintf(timestamp, "%d-%d-%dT%d:%d:%dZ",
+            (bcd ? f(t.Century) : t.Century - 1) * hundred + f(t.Year),
+            f(t.Month), f(t.Day), f(t.Hours), f(t.Minutes), f(t.Seconds));
 
     // Create crashdump DBus instance
     const std::string dbusPath =
@@ -407,6 +423,77 @@ void dumpContext(const std::shared_ptr<FatalCperRecord>& fatalPtr,
 std::string getCperFilename(size_t num)
 {
     return "ras-error" + std::to_string(num) + ".cper";
+}
+
+static uint8_t toBcd(int value)
+{
+    return static_cast<uint8_t>(((value / 10) << 4) | (value % 10));
+}
+
+bool createPmicCper(PmicCperRecord& rcd, uint64_t boardId, uint64_t& recordId,
+                    size_t errCount, const std::string& node)
+{
+    auto& hdr = rcd.Header;
+    hdr.SignatureStart = 0x52455043; // CPER
+    hdr.Revision = 0x0101;
+    hdr.SignatureEnd = 0xFFFFFFFF;
+    hdr.SectionCount = singleBit;
+    hdr.ErrorSeverity = singleBit; // Fatal
+    hdr.ValidationBits = cperValidPlatformId | cperValidTimestamp;
+    hdr.RecordLength = sizeof(PmicCperRecord);
+
+    const time_t now = time(nullptr);
+    tm utc{};
+    gmtime_r(&now, &utc);
+    hdr.TimeStamp = {toBcd(utc.tm_sec),
+                     toBcd(utc.tm_min),
+                     toBcd(utc.tm_hour),
+                     0,
+                     toBcd(utc.tm_mday),
+                     toBcd(utc.tm_mon + 1),
+                     toBcd(utc.tm_year % hundred),
+                     toBcd(nineteen + utc.tm_year / hundred)};
+
+    memcpy(&hdr.PlatformID, &boardId, sizeof(boardId));
+    hdr.NotificationType = gEfiEventNotificationTypePmicGuid;
+    hdr.RecordID = recordId++;
+    hdr.Flags = EFI_HW_ERROR_FLAGS_PREVERR;
+
+    auto& desc = rcd.SectionDescriptor;
+    desc.SectionOffset = sizeof(hdr) + sizeof(desc);
+    desc.SectionLength = sizeof(PmicErrorSection);
+    desc.Revision = 0x310D;    // ADDC gen 3, program ID 1, minor 0x0D
+    desc.SectionType = gEfiPmicErrorSectionGuid;
+    desc.Severity = singleBit; // Fatal
+
+    rcd.ErrorSection.SectionVersion = singleBit;
+    rcd.ErrorSection.SectionLength = sizeof(PmicErrorSection);
+    rcd.ErrorSection.ValidBits = tripleBit; // Identification and fault status
+
+    const std::string slotName = getCperFilename(errCount);
+    const std::string nodePrefix = node != "0" ? "node" + node + "-" : "";
+    const std::string cperFilePath = RAS_DIR + nodePrefix + "pmic-" + slotName;
+
+    // Replace whatever this node stored in the slot before.
+    for (const auto& entry : std::filesystem::directory_iterator(RAS_DIR))
+    {
+        const std::string name = entry.path().filename().string();
+        if (name.starts_with(nodePrefix) && name.ends_with(slotName))
+        {
+            std::filesystem::remove(entry.path());
+        }
+    }
+
+    std::ofstream out(cperFilePath, std::ios::binary);
+    if (!out.write(reinterpret_cast<const char*>(&rcd), sizeof(rcd)))
+    {
+        lg2::error("Failed to write PMIC CPER file: {CPERFILE}", "CPERFILE",
+                   cperFilePath);
+        return false;
+    }
+
+    lg2::info("Generated PMIC CPER file: {CPERFILE}", "CPERFILE", cperFilePath);
+    return true;
 }
 
 bool checkSignatureIdMatch(std::map<std::string, std::string>* configSigIdList,
