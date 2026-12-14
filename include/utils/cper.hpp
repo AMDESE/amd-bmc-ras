@@ -116,6 +116,20 @@ void createRecord(sdbusplus::asio::object_server& objectServer,
                   std::shared_ptr<sdbusplus::asio::connection>& systemBus,
                   const std::string&);
 
+/** @brief Writes a DIMM PMIC fatal error CPER into CPER slot errCount.
+ *
+ *  @param[in,out] rcd - PMIC record with the error section's socket, channel,
+ * DIMM slot and fault registers set; the rest is filled in here.
+ *  @param[in] boardId - Board ID stored as the platform ID.
+ *  @param[in,out] recordId - Record ID, incremented on use.
+ *  @param[in] errCount - CPER slot to write.
+ *  @param[in] node - host node number to determine single or multi host.
+ *
+ *  @return true if the CPER file was written.
+ */
+bool createPmicCper(PmicCperRecord& rcd, uint64_t boardId, uint64_t& recordId,
+                    size_t errCount, const std::string& node);
+
 /** @brief Calculates and sets the current timestamp in the provided data
  * structure.
  *

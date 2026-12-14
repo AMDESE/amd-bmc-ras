@@ -4,6 +4,7 @@
 #include "oem_cper.hpp"
 
 #include <sdbusplus/asio/connection.hpp>
+#include <sdbusplus/asio/object_server.hpp>
 #include <sdbusplus/bus/match.hpp>
 
 #include <algorithm>
@@ -83,6 +84,13 @@ class Manager
      *
      */
     virtual void registerEventHandler() = 0;
+
+    /** @brief Registers the D-Bus method amd-dimm uses to report a DIMM PMIC
+     * fatal error, which is stored as a crashdump CPER.
+     *
+     *  @param[in] objectServer - The D-Bus object server.
+     */
+    void registerPmicCperReport(sdbusplus::asio::object_server& objectServer);
 
   protected:
     size_t errCount;

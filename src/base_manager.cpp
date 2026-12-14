@@ -17,6 +17,7 @@ extern "C"
 #include <nlohmann/json.hpp>
 #include <phosphor-logging/lg2.hpp>
 #include <sdbusplus/bus/match.hpp>
+#include <xyz/openbmc_project/Common/error.hpp>
 
 #include <fstream>
 #include <set>
@@ -26,6 +27,8 @@ constexpr size_t maxByte = 0xFF;
 constexpr uint32_t badData = 0xBAADDA7A;
 constexpr size_t breakEventContext = 3;
 constexpr uint16_t breakEventBanks = 1;
+constexpr uint8_t maxUmcChannels = 16;
+constexpr uint8_t maxDimmSlots = 16;
 
 namespace amd
 {
@@ -643,6 +646,52 @@ void Manager::harvestBreakEvent(uint8_t socNum)
 
     // Keep break-event records aligned with existing APML/PLDM CPER format.
     rcd->ErrorRecord[sectionIdx].RegisterArraySize = 32;
+}
+
+void Manager::registerPmicCperReport(
+    sdbusplus::asio::object_server& objectServer)
+{
+    using sdbusplus::xyz::openbmc_project::Common::Error::InternalFailure;
+    using sdbusplus::xyz::openbmc_project::Common::Error::InvalidArgument;
+
+    auto iface = objectServer.add_interface(amd::ras::config::objectPath,
+                                            "com.amd.RAS.PmicCper");
+    iface->register_method(
+        "ReportPmicFatalError",
+        [this, &objectServer](uint64_t platformBoardId, uint8_t socket,
+                              uint8_t channel, uint8_t dimmSlot,
+                              const std::vector<uint8_t>& faultRegs) {
+            size_t logicalIdx;
+            if (!toLogicalIndex(socket, logicalIdx) ||
+                channel >= maxUmcChannels || dimmSlot >= maxDimmSlots ||
+                faultRegs.size() != pmicFaultRegCount)
+            {
+                lg2::error(
+                    "Rejected PMIC fatal error report: socket {SOCKET}, "
+                    "channel {CHANNEL}, DIMM slot {SLOT}, {COUNT} registers",
+                    "SOCKET", socket, "CHANNEL", channel, "SLOT", dimmSlot,
+                    "COUNT", faultRegs.size());
+                throw InvalidArgument();
+            }
+
+            std::unique_lock lock(harvestMutex);
+            PmicCperRecord pmicRcd{};
+            pmicRcd.ErrorSection.SocketId = socket;
+            pmicRcd.ErrorSection.ChannelId = channel;
+            pmicRcd.ErrorSection.DimmSlot = dimmSlot;
+            std::ranges::copy(faultRegs, pmicRcd.ErrorSection.FaultStatus);
+
+            if (!amd::ras::util::cper::createPmicCper(pmicRcd, platformBoardId,
+                                                      recordId, errCount, node))
+            {
+                throw InternalFailure();
+            }
+            amd::ras::util::cper::exportToDBus(errCount,
+                                               pmicRcd.Header.TimeStamp,
+                                               objectServer, systemBus, node);
+            amd::ras::util::cper::updateIndexFile(errCount, node);
+        });
+    iface->initialize();
 }
 
 } // namespace ras
