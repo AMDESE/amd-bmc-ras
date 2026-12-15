@@ -3404,13 +3404,17 @@ oob_status_t Manager::setMcaErrThreshold()
 
         memset(&oob_config, 0, sizeof(oob_config));
 
-        getOobRegisters(&oob_config);
+        ret = getOobRegisters(&oob_config);
 
         /* Core MCA Error Reporting Enable */
         oob_config.core_mca_err_reporting_en = 1;
         oob_config.mca_oob_misc0_ec_enable = 1;
 
-        ret = setRasOobConfig(oob_config);
+        // Never write back fields that could not be read
+        if (ret == OOB_SUCCESS)
+        {
+            ret = setRasOobConfig(oob_config);
+        }
 
         if (ret == OOB_SUCCESS)
         {
@@ -3440,13 +3444,17 @@ oob_status_t Manager::setMcaErrThreshold()
 
         memset(&oob_config, 0, sizeof(oob_config));
 
-        getOobRegisters(&oob_config);
+        ret = getOobRegisters(&oob_config);
 
         /* Core MCA Error Reporting Enable */
         oob_config.core_mca_err_reporting_en = 1;
         oob_config.mca_oob_misc0_ec_enable = 1;
 
-        ret = setRasOobConfig(oob_config);
+        // Never write back fields that could not be read
+        if (ret == OOB_SUCCESS)
+        {
+            ret = setRasOobConfig(oob_config);
+        }
 
         if (ret == OOB_SUCCESS)
         {
@@ -3475,12 +3483,16 @@ oob_status_t Manager::setMcaErrThreshold()
 
         memset(&oob_config, 0, sizeof(oob_config));
 
-        getOobRegisters(&oob_config);
+        ret = getOobRegisters(&oob_config);
 
         oob_config.dram_cecc_oob_ec_mode = 1;
         oob_config.mca_oob_misc0_ec_enable = 1;
 
-        ret = setRasOobConfig(oob_config);
+        // Never write back fields that could not be read
+        if (ret == OOB_SUCCESS)
+        {
+            ret = setRasOobConfig(oob_config);
+        }
 
         if (ret == OOB_SUCCESS)
         {
@@ -3577,7 +3589,7 @@ oob_status_t Manager::getRasOobConfig(struct oob_config_d_in* oob_config)
     else
     {
         oob_config->core_mca_err_reporting_en =
-            (dataOut >> PCIE_ERR_REPORT_EN & 1);
+            (dataOut >> MCA_ERR_REPORT_EN & 1);
         oob_config->dram_cecc_oob_ec_mode =
             (dataOut >> DRAM_CECC_OOB_EC_MODE & TRIBBLE_BITS);
         oob_config->pcie_err_reporting_en = (dataOut >> PCIE_ERR_REPORT_EN & 1);
