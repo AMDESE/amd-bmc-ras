@@ -226,9 +226,18 @@ void exportToDBus(size_t num, const EFI_ERROR_TIME_STAMP& TimeStampStr,
     // Use ISO-8601 as the timestamp format
     // For example: 2022-07-19T14:13:47Z
     const EFI_ERROR_TIME_STAMP& t = TimeStampStr;
+    // The record header timestamp is BCD. Records written before that held
+    // binary fields with Century 20 + tm_year / 100, i.e. 20 or 21; read
+    // those as before so a restored record keeps its time.
+    const bool isBcd = (t.Century != 20) && (t.Century != 21);
+    const auto field = [isBcd](uint8_t value) {
+        return isBcd ? ((value >> 4) * 10) + (value & 0x0F) : value;
+    };
+    const int year = isBcd ? (field(t.Century) * hundred) + field(t.Year)
+                           : ((t.Century - 1) * hundred) + t.Year;
     char timestamp[30];
-    sprintf(timestamp, "%d-%d-%dT%d:%d:%dZ", (t.Century - 1) * hundred + t.Year,
-            t.Month, t.Day, t.Hours, t.Minutes, t.Seconds);
+    sprintf(timestamp, "%d-%d-%dT%d:%d:%dZ", year, field(t.Month), field(t.Day),
+            field(t.Hours), field(t.Minutes), field(t.Seconds));
 
     // Create crashdump DBus instance
     const std::string dbusPath =
@@ -510,15 +519,22 @@ void calculateTimestamp(const std::shared_ptr<PtrType>& data)
     time_t tt = system_clock::to_time_t(now);
     tm utc_tm = *gmtime(&tt);
 
-    data->Header.TimeStamp.Seconds = utc_tm.tm_sec;
-    data->Header.TimeStamp.Minutes = utc_tm.tm_min;
-    data->Header.TimeStamp.Hours = utc_tm.tm_hour;
+    // UEFI CPER record header timestamp: every field except Flag is BCD
+    // (decoded with bcd2bin by the Linux kernel and with bcd_to_int by
+    // libcper); Century and Year split the full year, e.g. 20 and 26.
+    const auto toBcd = [](int value) {
+        return static_cast<uint8_t>(((value / 10) << 4) | (value % 10));
+    };
+    const int fullYear = utc_tm.tm_year + 1900;
+
+    data->Header.TimeStamp.Seconds = toBcd(utc_tm.tm_sec);
+    data->Header.TimeStamp.Minutes = toBcd(utc_tm.tm_min);
+    data->Header.TimeStamp.Hours = toBcd(utc_tm.tm_hour);
     data->Header.TimeStamp.Flag = singleBit;
-    data->Header.TimeStamp.Day = utc_tm.tm_mday;
-    data->Header.TimeStamp.Month = utc_tm.tm_mon + singleBit;
-    data->Header.TimeStamp.Year = utc_tm.tm_year;
-    data->Header.TimeStamp.Century = 20 + utc_tm.tm_year / hundred;
-    data->Header.TimeStamp.Year = data->Header.TimeStamp.Year % hundred;
+    data->Header.TimeStamp.Day = toBcd(utc_tm.tm_mday);
+    data->Header.TimeStamp.Month = toBcd(utc_tm.tm_mon + 1);
+    data->Header.TimeStamp.Year = toBcd(fullYear % hundred);
+    data->Header.TimeStamp.Century = toBcd(fullYear / hundred);
 }
 
 template <typename PtrType>
