@@ -35,6 +35,17 @@ constexpr uint16_t hundred = 100;
 constexpr uint16_t value256 = 0x100;
 constexpr size_t maxCperCount = 10;
 
+// IA32/X64 Processor Error Section ValidFields (UEFI N.2.4.2)
+constexpr uint64_t procErrApicIdValid = 0x1;
+constexpr uint64_t procErrCpuIdValid = 0x2;
+constexpr uint64_t procErrInfoNum = 1;
+constexpr uint64_t procCtxInfoNum = 1;
+constexpr size_t procErrInfoNumShift = 2;
+constexpr size_t procCtxInfoNumShift = 8;
+// IA32/X64 MS Check structure ValidFields: bit 0 ErrorType, bit 1
+// ProcessorContextCorrupt, bit 2 Uncorrected, bit 5 Overflow (UEFI N.2.4.2.3)
+constexpr uint64_t msCheckValidBits = 0x27;
+
 EFI_GUID gEfiEventCreatorIdGuid = {
     0x61FA3FAC,
     0xCB80,
@@ -360,8 +371,16 @@ bool dumpProcErrorInfoSection(
 
     for (uint32_t i = sectionStart; i < sectionEnd; i++)
     {
+        /* Every runtime section carries exactly one Processor Error Info
+         * structure and one Processor Context Info structure (UEFI N.2.4.2.1):
+         * bit 0     : Local APIC ID valid
+         * bit 1     : CPUID info valid
+         * bits 7:2  : number of Processor Error Info structures
+         * bits 13:8 : number of Processor Context Info structures */
         procPtr->McaErrorInfo[i].ProcError.ValidFields =
-            0b11 | (sectionLength << doubleBit) | (sectionLength << hexBit);
+            procErrApicIdValid | procErrCpuIdValid |
+            (procErrInfoNum << procErrInfoNumShift) |
+            (procCtxInfoNum << procCtxInfoNumShift);
 
         // Each section belongs to exactly one socket, so write that socket's
         // identity rather than looping over every configured CPU.
@@ -379,9 +398,15 @@ bool dumpProcErrorInfoSection(
         memcpy(&procPtr->McaErrorInfo[i].ErrorInfo.ErrorType,
                &gEfiIa32x64ErrorTypeMsCheckGuid, sizeof(EFI_GUID));
         procPtr->McaErrorInfo[i].ErrorInfo.ValidFields = singleBit;
-        procPtr->McaErrorInfo[i].ErrorInfo.CheckInfo.Data64 = checkInfo[i];
-        procPtr->McaErrorInfo[i].ContextInfo.RegisterType = singleBit;
-        procPtr->McaErrorInfo[i].ContextInfo.ArraySize = 32;
+        // MS Check ValidFields[15:0]: ErrorType, ProcessorContextCorrupt,
+        // Uncorrected and Overflow carry valid information
+        procPtr->McaErrorInfo[i].ErrorInfo.CheckInfo.Data64 =
+            checkInfo[i] | msCheckValidBits;
+        procPtr->McaErrorInfo[i].ContextInfo.RegisterType = singleBit; // MSR
+        /* Size in bytes of the register array that follows the context
+         * header: the whole MCA bank dump */
+        procPtr->McaErrorInfo[i].ContextInfo.ArraySize =
+            sizeof(procPtr->McaErrorInfo[i].DumpData);
     }
 
     return true;
