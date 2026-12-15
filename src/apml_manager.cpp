@@ -91,6 +91,15 @@ constexpr uint32_t umcHardwareId = 0x96;
 constexpr size_t crashdump = 1;
 constexpr size_t shutdown = 2;
 constexpr size_t blockId25 = 25;
+// CrashDumpData[] holds length32 banks of mcaDataBankLen 32-bit words
+// (oem_cper.hpp). The 5Bh validity check returns 9-bit counts, so both have
+// to be bounded before they size the record and index the CPER buffers. The
+// 5Ch read takes a one-byte offset (0-255 bytes), so at most 64 32-bit words
+// of a bank can be read; a longer length would wrap the offset and re-read
+// words 0-63.
+constexpr uint16_t maxMcaBanks = length32;
+constexpr uint16_t maxMcaWords = 64;
+static_assert(maxMcaWords <= mcaDataBankLen);
 constexpr uint16_t coreMcaHardwareId = 0xb0;
 constexpr size_t coresPerCcd = 32;
 constexpr size_t maxCoreIndex = 256;
@@ -1932,13 +1941,28 @@ void Manager::harvestMcaDataBanks(uint8_t socNum,
         return;
     }
 
+    uint16_t blockInstances = errorCheck.df_block_instances;
+    uint16_t errLogLen = errorCheck.err_log_len;
+
+    maxOffset32 = ((errLogLen % 4) ? 1 : 0) + (errLogLen >> 2);
+
+    if ((blockInstances > maxMcaBanks) || (maxOffset32 > maxMcaWords))
+    {
+        lg2::error("Socket {SOCKET}: MCA bank count {NUMBANKS} or length "
+                   "{MAX_OFFSET} words out of range. Not harvesting MCA banks",
+                   "SOCKET", socNum, "NUMBANKS", blockInstances, "MAX_OFFSET",
+                   maxOffset32);
+        blockInstances = 0;
+        errLogLen = 0;
+        maxOffset32 = 0;
+    }
+
     initFatalCperRecord(fatalSectionCount());
 
     amd::ras::util::cper::dumpProcessorError(rcd, sectionIdx, cpuId,
-                                             errorCheck.df_block_instances);
-    amd::ras::util::cper::dumpContext(rcd, errorCheck.df_block_instances,
-                                      errorCheck.err_log_len, sectionIdx, ppin,
-                                      uCode, contextType);
+                                             blockInstances);
+    amd::ras::util::cper::dumpContext(rcd, blockInstances, errLogLen,
+                                      sectionIdx, ppin, uCode, contextType);
 
     uint8_t blkId;
 
@@ -1961,19 +1985,25 @@ void Manager::harvestMcaDataBanks(uint8_t socNum,
         }
     }
 
-    maxOffset32 = ((errorCheck.err_log_len % 4) ? 1 : 0) +
-                  (errorCheck.err_log_len >> 2);
-
-    uint16_t blockInstances = errorCheck.df_block_instances;
-
     lg2::info("Number of Valid MCA bank: {NUMBANKS}", "NUMBANKS",
               blockInstances);
     lg2::info("Number of 32 Bit Words:{MAX_OFFSET}", "MAX_OFFSET", maxOffset32);
 
-    while (n < errorCheck.df_block_instances)
+    // Set once a word has used all its retries: the mailbox is not answering,
+    // so the rest of the record is marked invalid without more reads.
+    bool mailboxFailed = false;
+
+    while (n < blockInstances)
     {
         for (uint32_t offset = 0; offset < maxOffset32; offset++)
         {
+            if (mailboxFailed == true)
+            {
+                rcd->ErrorRecord[sectionIdx].CrashDumpData[n].McaData[offset] =
+                    badData;
+                continue;
+            }
+
             memset(&buffer, 0, sizeof(buffer));
             memset(&dfError, 0, sizeof(dfError));
             /* Offset */
@@ -1987,7 +2017,12 @@ void Manager::harvestMcaDataBanks(uint8_t socNum,
 
             if (ret != OOB_SUCCESS)
             {
-                while (*apmlRetryCount > 0)
+                // Retry budget is per 32-bit word, and the first word that
+                // uses it up ends the reads for this record. Decrementing the
+                // shared config value left later words with no retry at all.
+                int64_t retriesLeft = *apmlRetryCount;
+
+                while (retriesLeft > 0)
                 {
                     memset(&buffer, 0, sizeof(buffer));
                     memset(&dfError, 0, sizeof(dfError));
@@ -2004,19 +2039,23 @@ void Manager::harvestMcaDataBanks(uint8_t socNum,
                     {
                         break;
                     }
-                    (*apmlRetryCount)--;
+                    retriesLeft--;
                     sleep(1);
                 }
                 if (ret != OOB_SUCCESS)
                 {
                     lg2::error("Socket {SOCKET} : Failed to get MCA bank data "
-                               "from Bank:{N}, Offset:{OFFSET}",
+                               "from Bank:{N}, Offset:{OFFSET}, Err:{ERR}",
                                "SOCKET", socNum, "N", n, "OFFSET", lg2::hex,
-                               offset);
+                               offset, "ERR", ret);
+                    lg2::error("Socket {SOCKET} : Marking the remaining MCA "
+                               "bank data invalid",
+                               "SOCKET", socNum);
                     rcd->ErrorRecord[sectionIdx]
                         .CrashDumpData[n]
                         .McaData[offset] =
                         badData; // Write BAADDA7A pattern on error
+                    mailboxFailed = true;
                     continue;
                 }
 
@@ -2029,13 +2068,13 @@ void Manager::harvestMcaDataBanks(uint8_t socNum,
         n++;
     }
 
-    processMcaBankSignatures(sectionIdx, errorCheck.df_block_instances);
+    processMcaBankSignatures(sectionIdx, blockInstances);
 
     uint32_t ipidOffsetLo = std::stoul((*sigIDOffset)[2], nullptr, base16);
     uint32_t ipidOffsetHi = std::stoul((*sigIDOffset)[3], nullptr, base16);
     uint32_t statusOffsetHi = std::stoul((*sigIDOffset)[5], nullptr, base16);
 
-    for (uint16_t bank = 0; bank < errorCheck.df_block_instances; bank++)
+    for (uint16_t bank = 0; bank < blockInstances; bank++)
     {
         uint32_t mcaStatusHi = rcd->ErrorRecord[sectionIdx]
                                    .CrashDumpData[bank]
@@ -2187,47 +2226,46 @@ bool Manager::harvestMcaValidityCheck(uint8_t info,
                                       struct ras_df_err_chk* errorCheck)
 {
     oob_status_t ret = OOB_MAILBOX_CMD_UNKNOWN;
-    uint16_t retries = 0;
-    bool mcaValidityCheck = true;
     uint8_t mcaDebugLogId = 32;
 
     amd::ras::config::Manager::AttributeValue apmlRetry =
         configMgr.getAttribute("ApmlRetries");
     int64_t* apmlRetryCount = std::get_if<int64_t>(&apmlRetry);
+    int64_t attempts = (apmlRetryCount != nullptr) ? *apmlRetryCount + 1 : 1;
 
-    while (ret != OOB_SUCCESS)
+    for (int64_t retries = 1; retries <= attempts; retries++)
     {
-        retries++;
+        // read_ras_df_err_validity_check() only writes errorCheck on
+        // success. Clear it so a failed read never leaves a stale or
+        // uninitialised bank count behind.
+        *errorCheck = {};
 
         ret = read_ras_df_err_validity_check(info, mcaDebugLogId, errorCheck);
 
-        if (retries > *apmlRetryCount)
+        if ((ret == OOB_SUCCESS) && (errorCheck->df_block_instances != 0) &&
+            (errorCheck->df_block_instances <= maxMcaBanks))
         {
-            lg2::error(
-                "Socket {SOCK}: Failed to get MCA debug log ID with valid status",
-                "SOCK", info);
-            break;
+            return true;
         }
 
-        if ((errorCheck->df_block_instances == 0) ||
-            (errorCheck->df_block_instances > 32))
+        lg2::error("Socket {SOCKET}: Invalid MCA bank validity status. "
+                   "Retry Count: {RETRY_COUNT}, Err: {ERR}, Banks: {NUMBANKS}",
+                   "SOCKET", info, "RETRY_COUNT", retries, "ERR", ret,
+                   "NUMBANKS",
+                   static_cast<uint16_t>(errorCheck->df_block_instances));
+        if (retries < attempts)
         {
-            lg2::error("Socket {SOCKET}: Invalid MCA bank validity status. "
-                       "Retry Count: {RETRY_COUNT}",
-                       "SOCKET", info, "RETRY_COUNT", retries);
-            ret = OOB_MAILBOX_CMD_UNKNOWN;
             sleep(1);
-            continue;
         }
     }
 
-    if ((errorCheck->df_block_instances <= 0) ||
-        (errorCheck->df_block_instances > 32))
-    {
-        mcaValidityCheck = false;
-    }
+    lg2::error(
+        "Socket {SOCK}: Failed to get MCA debug log ID with valid status",
+        "SOCK", info);
 
-    return mcaValidityCheck;
+    *errorCheck = {};
+
+    return false;
 }
 
 bool Manager::markSocketAlertProcessed(uint8_t socNum)
@@ -2467,7 +2505,7 @@ void Manager::mergeAutonomousTraceData(const std::string& fullPath)
 bool Manager::decodeInterrupt(uint8_t socNum, uint32_t src)
 {
     std::unique_lock lock(harvestMutex);
-    struct ras_df_err_chk errorCheck;
+    struct ras_df_err_chk errorCheck = {};
     bool fchHangError = false;
     bool resetReady = false;
     bool runtimeError = false;
@@ -2840,7 +2878,7 @@ bool Manager::decodeInterrupt(uint8_t socNum, uint32_t src)
 bool Manager::decodeInterrupt(uint8_t socNum)
 {
     std::unique_lock lock(harvestMutex);
-    struct ras_df_err_chk errorCheck;
+    struct ras_df_err_chk errorCheck = {};
     uint8_t buf;
     bool fchHangError = false;
     bool resetReady = false;
