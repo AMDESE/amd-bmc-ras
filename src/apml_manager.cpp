@@ -91,6 +91,9 @@ constexpr uint32_t umcHardwareId = 0x96;
 constexpr size_t crashdump = 1;
 constexpr size_t shutdown = 2;
 constexpr size_t blockId25 = 25;
+// The APML runtime error info request carries an 8-bit offset, so 0xFC is
+// the last 4-byte aligned offset that can be addressed.
+constexpr uint32_t maxRtErrOffset = 0xFC;
 constexpr uint16_t coreMcaHardwareId = 0xb0;
 constexpr size_t coresPerCcd = 32;
 constexpr size_t maxCoreIndex = 256;
@@ -3807,10 +3810,27 @@ void Manager::dumpProcErrorSection(
         }
 
         uint32_t dumpIndex = 0;
+        // Never write past DumpData[] / PcieData[] of this section
+        const uint32_t dumpCapacity = ProcPtr ? length32 : length91;
 
-        for (offset = baseOffset; offset < inst.number_bytes;
+        if (inst.number_bytes > (maxRtErrOffset + 4))
+        {
+            lg2::info("Socket {SOCKET}: runtime error instance {INST} has "
+                      "{BYTES} bytes; only the first {MAX} bytes can be "
+                      "addressed by the 8-bit request offset",
+                      "SOCKET", socNum, "INST", n, "BYTES", inst.number_bytes,
+                      "MAX", maxRtErrOffset + 4);
+        }
+
+        for (offset = baseOffset;
+             (offset < inst.number_bytes) && (offset <= maxRtErrOffset);
              offset = offset + 4)
         {
+            if (dumpIndex >= dumpCapacity)
+            {
+                break;
+            }
+
             memset(&dataIn, 0, sizeof(dataIn));
             memset(&dataOut, 0, sizeof(dataOut));
             dataIn.offset = offset;
