@@ -78,7 +78,13 @@ static const char* getRequestTypeStr(uint8_t reqType)
     }
 }
 
-constexpr size_t chipSelNumPos = 21;
+// Chip-select number position in the DRAM CECC runtime error info dword.
+//
+// Hardware ordering (PPR Volume 5 Table 178 is being corrected to match,
+// PLAT-217270):
+//   [26] sub channel, [25:24] chip-select number, [23:21] PLR.
+// PLR and the sub channel are not part of the DIMM index.
+constexpr size_t chipSelNumPos = 24;
 constexpr size_t mcaErrOverflow = 8;
 constexpr size_t dramCeccErrOverflow = 16;
 constexpr size_t pcieErrOverflow = 32;
