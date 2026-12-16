@@ -979,7 +979,16 @@ void Manager::handleSysMgmtCtrlError(uint8_t socNum)
                                        objectServer, systemBus, node);
     amd::ras::util::cper::updateIndexFile(errCount, node);
 
-    executeRecoveryAction(sysMgmtCtrlErr, socNum);
+    amd::ras::config::Manager::AttributeValue resetSignalVal =
+        configMgr.getAttribute("ResetSignalType");
+    std::string* resetSignal = std::get_if<std::string>(&resetSignalVal);
+
+    amd::ras::config::Manager::AttributeValue systemRecoveryVal =
+        configMgr.getAttribute("SystemRecoveryMode");
+    std::string* systemRecovery = std::get_if<std::string>(&systemRecoveryVal);
+
+    amd::ras::util::rasRecoveryAction(node, sysMgmtCtrlErr, systemRecovery,
+                                      resetSignal);
 
     cleanupFatalCperRecord();
 }
