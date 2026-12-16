@@ -2,6 +2,12 @@
   "CpuCount": 1,
   "Model": ["0x50","0x51","0xC0"],
   "FamilyID": "0x1A",
+  "DramCeccChannelMap": [
+    "H", "H", "D", "D", "F", "F", "B", "B",
+    "G", "G", "C", "C", "E", "E", "A", "A",
+    "P", "P", "L", "L", "N", "N", "J", "J",
+    "O", "O", "K", "K", "M", "M", "I", "I"
+  ],
   "DebugLogID": [
     1,
     2,

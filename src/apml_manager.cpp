@@ -4106,19 +4106,19 @@ void Manager::updateDramCeccErrorCount(uint8_t socNum, uint32_t dataOut)
     lg2::info("Channel from the APML {CHN}, data {DATA}", "CHN", ch_num, "DATA",
               lg2::hex, dataOut);
 
-    std::map<int, char> dimmPairSequence = {
-        {0, 'H'},  {1, 'H'},  {2, 'D'},  {3, 'D'},  {4, 'F'},  {5, 'F'},
-        {6, 'B'},  {7, 'B'},  {8, 'G'},  {9, 'G'},  {10, 'C'}, {11, 'C'},
-        {12, 'E'}, {13, 'E'}, {14, 'A'}, {15, 'A'}, {16, 'P'}, {17, 'P'},
-        {18, 'L'}, {19, 'L'}, {20, 'N'}, {21, 'N'}, {22, 'J'}, {23, 'J'},
-        {24, 'O'}, {25, 'O'}, {26, 'K'}, {27, 'K'}, {28, 'M'}, {29, 'M'},
-        {30, 'I'}, {31, 'I'}};
-
-    char channel = '\0';
-    auto it = dimmPairSequence.find(ch_num);
-    if (it != dimmPairSequence.end())
+    // The UMC to DIMM channel letter mapping is platform specific and comes
+    // from the platform configuration (DramCeccChannelMap).
+    if (ch_num >= dramCeccChannelMap.size())
     {
-        channel = it->second;
+        lg2::error("No DRAM channel mapping for UMC {CHN} (map size {SIZE})",
+                   "CHN", ch_num, "SIZE", dramCeccChannelMap.size());
+        return;
+    }
+    char channel = dramCeccChannelMap[ch_num];
+    if (channel == '\0')
+    {
+        lg2::error("Empty DRAM channel mapping for UMC {CHN}", "CHN", ch_num);
+        return;
     }
 
     std::string rootErrStatus =
