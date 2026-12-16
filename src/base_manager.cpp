@@ -353,6 +353,21 @@ void Manager::loadPlatformConfig()
         }
     }
 
+    if (jsonData.contains("DramCeccChannelMap"))
+    {
+        // One DIMM channel letter per UMC instance, indexed by UMC number.
+        dramCeccChannelMap.clear();
+        for (const auto& ch : jsonData["DramCeccChannelMap"])
+        {
+            std::string letter = ch.get<std::string>();
+            dramCeccChannelMap.push_back(letter.empty() ? '\0' : letter[0]);
+        }
+    }
+    else
+    {
+        lg2::error("DramCeccChannelMap missing in platform config");
+    }
+
     file.close();
 }
 

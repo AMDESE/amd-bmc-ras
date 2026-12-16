@@ -109,6 +109,8 @@ class Manager
     size_t whFamilyId;
     std::vector<size_t> whModels;
     std::vector<uint8_t> blockId;
+    /** @brief DIMM channel letter for each UMC instance (index = UMC). */
+    std::vector<char> dramCeccChannelMap;
     std::mutex harvestMutex;
     bool fatalDescriptorsInitialized = false;
 
@@ -249,7 +251,7 @@ class Manager
     /** @brief Load platform configuration from JSON.
      *
      *  @details This API reads the platform configuration JSON file
-     *  and populates Model, FamilyID, and DebugLogID fields.
+     *  and populates Model, FamilyID, DebugLogID and DramCeccChannelMap fields.
      */
     void loadPlatformConfig();
 
