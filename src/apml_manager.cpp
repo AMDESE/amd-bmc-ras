@@ -111,6 +111,11 @@ constexpr int fatalDelayRetrySecs = 30;
 // Outcome of the override for the current host boot. /run survives a restart
 // of this service but not a BMC reboot.
 constexpr const char* fatalDelayStateFile = "/run/amd-ras/fatal-harvest-delay";
+// While PMFW is not serving mailbox commands, retry the initialization and the
+// early SBRMI alert unmask every platformInitRetrySec seconds, and log a
+// failure only once every platformInitLogInterval attempts.
+constexpr int64_t platformInitRetrySec = 1;
+constexpr size_t platformInitLogInterval = 60;
 
 void writeOobRegister(uint8_t info, uint32_t reg, uint32_t value)
 {
@@ -162,7 +167,8 @@ Manager::Manager(amd::ras::config::Manager& manager,
     DramCeccErrorPollingEvent(nullptr), PcieAerErrorPollingEvent(nullptr),
     mcaErrorHarvestMtx(), dramErrorHarvestMtx(), pcieErrorHarvestMtx(),
     conn(std::make_shared<sdbusplus::asio::connection>(io)),
-    fatalDelayRetryTimer(io), fatalDelayRetryCount(0)
+    fatalDelayRetryTimer(io), fatalDelayRetryCount(0),
+    platformInitRetryTimer(io), unmaskRetryTimer(io)
 {}
 
 void Manager::currentHostStateMonitor()
@@ -173,7 +179,6 @@ void Manager::currentHostStateMonitor()
         "interface='org.freedesktop.DBus.Properties', "
         "arg0='xyz.openbmc_project.State.Host'",
         [this](sdbusplus::message_t& message) {
-            oob_status_t ret = OOB_MAILBOX_CMD_UNKNOWN;
             std::string intfName;
             std::map<std::string, std::variant<std::string>> properties;
 
@@ -213,48 +218,52 @@ void Manager::currentHostStateMonitor()
                 "xyz.openbmc_project.State.Host.HostState.Off")
             {
                 resetFatalHarvestDelay();
+
+                // Nothing to initialize while the host is off. The next
+                // power-on starts the initialization and the unmask again.
+                initRetryGeneration++;
+                unmaskRetryGeneration++;
+                platformInitRetryTimer.cancel();
+                unmaskRetryTimer.cancel();
+                platformInitAttempts = 0;
+                unmaskAttempts = 0;
             }
             else
             {
                 lg2::info("Current host state monitor changed");
-                uint32_t dataOut = 0;
 
-                while (ret != OOB_SUCCESS)
-                {
-                    ret = get_bmc_ras_oob_config(0, &dataOut);
+                // A host reset can restore the SBRMI alert mask. Unmask it now
+                // so a boot-time error is not missed while PMFW is not ready
+                // (after such an error PMFW may never become ready).
+                unmaskSbrmiAlertEarly();
 
-                    if (ret == OOB_SUCCESS)
-                    {
-                        platformInitialize();
-                        watchdogTimerCounter = 0;
-                        break;
-                    }
-                    sleep(1);
-                }
+                // Wait for PMFW without blocking the io loop: a retry timer
+                // replaces the former sleep loop, so APML alerts are handled
+                // in the meantime.
+                initializeWhenReady(InitTrigger::hostOn);
             }
         });
 }
 
-void Manager::platformInitialize()
+bool Manager::platformInitialize()
 {
     oob_status_t ret = OOB_MAILBOX_CMD_UNKNOWN;
     struct processor_info platInfo[1];
 
     if (platformInitialized == false)
     {
-        while (ret != OOB_SUCCESS)
+        // A single attempt: this runs on the io_context thread and must not
+        // wait for the processor to answer. The caller retries from a timer.
+        uint8_t socNum = 0;
+
+        ret = esmi_get_processor_info(socNum, platInfo);
+
+        if (ret != OOB_SUCCESS)
         {
-            uint8_t socNum = 0;
-
-            ret = esmi_get_processor_info(socNum, platInfo);
-
-            if (ret == OOB_SUCCESS)
-            {
-                familyId = platInfo->family;
-                break;
-            }
-            sleep(1);
+            return false;
         }
+
+        familyId = platInfo->family;
 
         if (ret == OOB_SUCCESS)
         {
@@ -333,6 +342,155 @@ void Manager::platformInitialize()
             // initialization above starts them via runTimeErrorPolling().
             lg2::info("Re-arming runtime error polling timers");
             runTimeErrorPolling();
+        }
+    }
+
+    return true;
+}
+
+void Manager::initializeWhenReady(InitTrigger trigger)
+{
+    // A new request replaces a pending retry
+    platformInitRetryTimer.cancel();
+    const uint32_t generation = ++initRetryGeneration;
+
+    // Guard against exceptions (e.g. unsupported family) so the service keeps
+    // running to handle APML alerts; this now also runs from the retry timer.
+    bool initialized = false;
+    try
+    {
+        initialized = tryPlatformInitialize(trigger);
+    }
+    catch (const std::exception& e)
+    {
+        lg2::error("Platform initialization failed: {ERROR}", "ERROR",
+                   e.what());
+        return;
+    }
+
+    if (initialized)
+    {
+        if (platformInitAttempts > 0)
+        {
+            lg2::info("Platform initialization completed after {COUNT} "
+                      "retries",
+                      "COUNT", platformInitAttempts);
+        }
+        platformInitAttempts = 0;
+        return;
+    }
+
+    // PMFW is not serving mailbox commands yet. Do not wait here: retry from
+    // a timer so the APML alert handling keeps running in the meantime.
+    if ((platformInitAttempts % platformInitLogInterval) == 0)
+    {
+        lg2::info("PMFW not answering yet, retrying the platform "
+                  "initialization (attempt {ATTEMPT})",
+                  "ATTEMPT", platformInitAttempts + 1);
+    }
+    platformInitAttempts++;
+
+    // SB-TSI shares APML_ALERT_L: a temperature alert latched while PMFW does
+    // not answer would hold the pin and hide a RAS alert edge. Normally
+    // clearSbrmiAlertMask() releases it once PMFW answers; until then the
+    // read-to-clear SBTSIx02 is read on each attempt.
+    for (size_t i : socIndex)
+    {
+        uint8_t tsiStatus = 0;
+        if ((read_sbtsi_status(static_cast<uint8_t>(i), &tsiStatus) ==
+             OOB_SUCCESS) &&
+            (tsiStatus != 0))
+        {
+            lg2::info("Socket {SOC}: Cleared latched SB-TSI alert while "
+                      "waiting for PMFW. SBTSIx02 was {STS}",
+                      "SOC", i, "STS", lg2::hex, tsiStatus);
+        }
+    }
+
+    platformInitRetryTimer.expires_after(
+        std::chrono::seconds(platformInitRetrySec));
+    platformInitRetryTimer.async_wait(
+        [this, trigger, generation](const boost::system::error_code& ec) {
+            if (ec)
+            {
+                if (ec != boost::asio::error::operation_aborted)
+                {
+                    lg2::error("Platform init retry timer error: {MSG}", "MSG",
+                               ec.message().c_str());
+                }
+                return;
+            }
+            if (generation != initRetryGeneration)
+            {
+                // Replaced by a newer request or cancelled by the host
+                // power-off after this wait had already completed
+                return;
+            }
+            initializeWhenReady(trigger);
+        });
+}
+
+bool Manager::tryPlatformInitialize(InitTrigger trigger)
+{
+    uint32_t dataOut = 0;
+    oob_status_t ret = get_bmc_ras_oob_config(0, &dataOut);
+
+    // As the former service start loop: a PMFW without the OOB config command
+    // is detected through the processor info. Also used when a host power-on
+    // arrives before the first initialization completed.
+    if (((trigger == InitTrigger::serviceStart) || !platformInitialized) &&
+        (ret == OOB_MAILBOX_CMD_UNKNOWN))
+    {
+        ret = esmi_get_processor_info(0, plat_info);
+    }
+
+    if (ret != OOB_SUCCESS)
+    {
+        return false;
+    }
+
+    if (trigger == InitTrigger::serviceStart)
+    {
+        lg2::info("PLATFORM INIT");
+    }
+
+    if (!platformInitialize())
+    {
+        return false;
+    }
+
+    if (trigger == InitTrigger::hostOn)
+    {
+        watchdogTimerCounter = 0;
+    }
+
+    if (!cpuIdsRead)
+    {
+        readCpuIds();
+        cpuIdsRead = true;
+    }
+
+    return true;
+}
+
+void Manager::readCpuIds()
+{
+    /*Read CpuID*/
+    for (size_t i = 0; i < cpuCount; i++)
+    {
+        uint32_t coreId = 0;
+        oob_status_t ret;
+        cpuId[i].eax = 1;
+        cpuId[i].ebx = 0;
+        cpuId[i].ecx = 0;
+        cpuId[i].edx = 0;
+
+        ret = esmi_oob_cpuid(socIndex[i], coreId, &cpuId[i].eax, &cpuId[i].ebx,
+                             &cpuId[i].ecx, &cpuId[i].edx);
+
+        if (ret)
+        {
+            lg2::error("Failed to get the CPUID for socket {CPU}", "CPU", i);
         }
     }
 }
@@ -474,8 +632,6 @@ void Manager::pcieAerErrorPollingHandler(int64_t* pollingPeriod)
 void Manager::init()
 {
     lg2::info("APML MANAGER INIT");
-    oob_status_t ret = OOB_MAILBOX_CMD_UNKNOWN;
-    uint32_t dataOut = 0;
 
     getCpuSocketInfo();
 
@@ -498,19 +654,9 @@ void Manager::init()
         throw std::runtime_error("Failed to copy gpio config file");
     }
 
-    while (ret != OOB_SUCCESS)
-    {
-        ret = get_bmc_ras_oob_config(0, &dataOut);
-
-        if (ret == OOB_MAILBOX_CMD_UNKNOWN)
-        {
-            ret = esmi_get_processor_info(0, plat_info);
-        }
-        sleep(1);
-    }
-
-    lg2::info("PLATFORM INIT");
-
+    // The platform config is read before the first initialization attempt,
+    // which needs the family and models. Waiting for PMFW is done by
+    // initializeWhenReady() at the end, without blocking.
     std::ifstream file("/var/lib/platform-config/platform.json");
     if (!file.is_open())
     {
@@ -552,8 +698,6 @@ void Manager::init()
     }
 
     file.close();
-
-    platformInitialize();
 
     static auto match = sdbusplus::bus::match_t(
         *conn,
@@ -650,24 +794,17 @@ void Manager::init()
             }
         });
 
-    /*Read CpuID*/
-    for (size_t i = 0; i < cpuCount; i++)
-    {
-        uint32_t coreId = 0;
-        oob_status_t ret;
-        cpuId[i].eax = 1;
-        cpuId[i].ebx = 0;
-        cpuId[i].ecx = 0;
-        cpuId[i].edx = 0;
+    // Watch the host power state from the start, so a power-on (or the
+    // RSMRST recovery of a boot-time error) is seen even when PMFW does not
+    // answer at service start. platformInitialize() registers the same match
+    // (once).
+    currentHostStateMonitor();
 
-        ret = esmi_oob_cpuid(socIndex[i], coreId, &cpuId[i].eax, &cpuId[i].ebx,
-                             &cpuId[i].ecx, &cpuId[i].edx);
-
-        if (ret)
-        {
-            lg2::error("Failed to get the CPUID for socket {CPU}", "CPU", i);
-        }
-    }
+    // One initialization attempt now; while PMFW does not answer (host off,
+    // or a boot-time error) it is retried from a timer, and the service goes
+    // on to arm the APML alert lines in configure(). The CPUIDs are read once
+    // the initialization completes.
+    initializeWhenReady(InitTrigger::serviceStart);
 }
 
 void Manager::configure()
@@ -714,6 +851,10 @@ void Manager::configure()
             armAlertWait(gpioEventDescriptors[i], gpioLines[i], socIndex[i]);
         }
     }
+
+    // Unmask APML_ALERT_L now that the alert lines are armed, without waiting
+    // for PMFW, so a boot-time error raised before PMFW is ready is delivered.
+    unmaskSbrmiAlertEarly();
 }
 
 void Manager::clearSbrmiAlertMask(uint8_t socNum)
@@ -847,6 +988,115 @@ void Manager::clearSbrmiAlertMask(uint8_t socNum)
     runTimeErrorInfoCheck(mcaErr, interruptMode);
     runTimeErrorInfoCheck(dramCeccErr, interruptMode);
     runTimeErrorInfoCheck(pcieErr, interruptMode);
+}
+
+bool Manager::unmaskSbrmiAlert(uint8_t socNum, bool logFailure)
+{
+    uint8_t buffer = 0;
+
+    oob_status_t ret =
+        esmi_oob_read_byte(socNum, sbrmiControlRegister, SBRMI, &buffer);
+    if (ret != OOB_SUCCESS)
+    {
+        if (logFailure)
+        {
+            lg2::error("Socket {SOC}: Failed to read register: {REGISTER}",
+                       "SOC", socNum, "REGISTER", lg2::hex,
+                       sbrmiControlRegister);
+        }
+        return false;
+    }
+
+    // Same mask bits as clearSbrmiAlertMask(); the alert status registers are
+    // left untouched so a latched error is still harvested.
+    buffer = buffer & 0xBE;
+
+    ret = esmi_oob_write_byte(socNum, sbrmiControlRegister, SBRMI, buffer);
+    if (ret != OOB_SUCCESS)
+    {
+        if (logFailure)
+        {
+            lg2::error("Socket {SOC}: Failed to write register: {REG}", "SOC",
+                       socNum, "REG", lg2::hex, sbrmiControlRegister);
+        }
+        return false;
+    }
+
+    // SB-TSI shares APML_ALERT_L with SB-RMI: a temperature alert latched
+    // during boot holds the pin low and would hide the RAS alert edge.
+    // SBTSIx02 is read-to-clear (as in clearSbrmiAlertMask()).
+    uint8_t tsiStatus = 0;
+    if ((read_sbtsi_status(socNum, &tsiStatus) == OOB_SUCCESS) &&
+        (tsiStatus != 0))
+    {
+        lg2::info(
+            "Socket {SOC}: Cleared latched SB-TSI alert. SBTSIx02 was {STS}",
+            "SOC", socNum, "STS", lg2::hex, tsiStatus);
+    }
+
+    return true;
+}
+
+void Manager::unmaskSbrmiAlertEarly()
+{
+    // Boot-time errors can be signaled before PMFW is ready, and PMFW may
+    // never become ready after such an error. The SBRMI alert mask must be
+    // cleared by then, or APML_ALERT_L is not asserted and the error is not
+    // seen. Only the mask bit is cleared, so an error that is already latched
+    // asserts the alert once unmasked. One quick attempt per socket, retried
+    // from a timer until every socket is unmasked or the host powers off;
+    // never blocks the io loop.
+    unmaskRetryTimer.cancel();
+    const uint32_t generation = ++unmaskRetryGeneration;
+
+    const bool logAttempt = (unmaskAttempts % platformInitLogInterval) == 0;
+    bool allUnmasked = true;
+
+    for (size_t i : socIndex)
+    {
+        if (!unmaskSbrmiAlert(static_cast<uint8_t>(i), logAttempt))
+        {
+            allUnmasked = false;
+        }
+    }
+
+    if (allUnmasked)
+    {
+        lg2::info("SBRMI alert mask cleared early on all sockets ({COUNT} "
+                  "retries)",
+                  "COUNT", unmaskAttempts);
+        unmaskAttempts = 0;
+        return;
+    }
+
+    if (logAttempt)
+    {
+        lg2::info("SBRMI alert mask not cleared early (attempt {ATTEMPT}). "
+                  "Retrying",
+                  "ATTEMPT", unmaskAttempts + 1);
+    }
+    unmaskAttempts++;
+
+    unmaskRetryTimer.expires_after(std::chrono::seconds(platformInitRetrySec));
+    unmaskRetryTimer.async_wait(
+        [this, generation](const boost::system::error_code& ec) {
+            if (ec)
+            {
+                if (ec != boost::asio::error::operation_aborted)
+                {
+                    lg2::error("SBRMI unmask retry timer error: {MSG}", "MSG",
+                               ec.message().c_str());
+                }
+                return;
+            }
+            if (generation != unmaskRetryGeneration)
+            {
+                // Replaced by a newer request or cancelled by the host
+                // power-off after this wait had already completed
+                return;
+            }
+            unmaskSbrmiAlertEarly();
+        });
 }
 
 void Manager::requestGPIOEvents(
