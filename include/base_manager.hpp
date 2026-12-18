@@ -7,6 +7,7 @@
 #include <sdbusplus/bus/match.hpp>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <map>
 #include <mutex>
@@ -16,6 +17,17 @@ constexpr size_t socket1 = 1;
 constexpr size_t socket2 = 2;
 constexpr size_t socket3 = 3;
 constexpr size_t socket4 = 4;
+
+// MP0 out-of-band message: SBRMI registers 0x80-0x87.
+constexpr uint8_t mp0OutBndMsgBaseReg = 0x80;
+constexpr size_t mp0OutBndMsgLen = 8;
+constexpr uint16_t mp0OutBndMsgRetries = 3;
+// Legacy (family <= 1Ah) retry budget for the same registers.
+constexpr uint16_t mp0OutBndMsgLegacyRetries = 10;
+
+// Highest processor family using the legacy BreakEvent flow (raw Mp0OutBndMsg
+// bytes). Newer families (1Bh and later) log control plane errors in MCA.
+constexpr uint32_t legacyPlatformFamilyId = 0x1A;
 
 namespace amd
 {
@@ -114,6 +126,14 @@ class Manager
     std::mutex harvestMutex;
     bool fatalDescriptorsInitialized = false;
 
+    /** @brief True on legacy platforms (processor family <= 1Ah).
+     *
+     *  @details Set by platformInitialize() from the processor info it
+     *  already reads. Defaults to true until platform initialization
+     *  completes, so uninitialized platforms use the legacy BreakEvent flow.
+     */
+    bool legacyPlatform = true;
+
     /** @brief Shared D-Bus system bus connection.
      *
      *  @details Used by the common PMFW status signal subscription and by
@@ -139,7 +159,7 @@ class Manager
      */
     std::atomic<uint32_t> bootTimeRecoveryAttempts{0};
 
-    /** @brief ASP boot status registers captured by harvestBreakEvent(). */
+    /** @brief ASP boot status registers captured by readMp0OutBndMsg(). */
     struct BreakEventStatus
     {
         std::optional<uint8_t> msg0; //!< SBRMI::MP0OutBndMsg0 (0x80)
@@ -152,7 +172,7 @@ class Manager
     /** @brief Check whether the ASP reports a boot-time fatal error.
      *
      *  @details Decodes SBRMI::MP0OutBndMsg0 as captured by
-     *  harvestBreakEvent(), without reading the registers again. A value of
+     *  readMp0OutBndMsg(), without reading the registers again. A value of
      *  0xA1 (BOOT_TIME_ERROR_CODE) indicates a boot-time fatal error. The
      *  cached entry for the socket is consumed.
      *
@@ -357,14 +377,48 @@ class Manager
      */
     void processMcaBankSignatures(size_t sectionIdx, uint16_t numBanks);
 
-    /** @brief Harvest break-event data from OOB registers.
+    /** @brief Read the MP0 out-of-band message registers.
      *
-     *  @details Builds a fatal CPER break-event section by reading
-     *  SBRMI OOB registers `0x80-0x87` for the specified socket.
+     *  @details Reads SBRMI registers `0x80-0x87` (MP0OUTBNDMSG0..7) for the
+     *  specified socket, one byte per entry. With the re-architected
+     *  BreakEvent flow this message is only a notice that the control plane
+     *  error is logged in an MCA bank. It does not carry the error itself.
+     *  On newer platforms (family > 1Ah) each read is retried a small,
+     *  bounded number of times so the BMC stays inside the firmware delay
+     *  before the reset. Legacy platforms keep the legacy retry budget.
      *
      *  @param[in] socNum - Socket number.
+     *  @param[out] msg - Message bytes. Bytes that failed to read are set to
+     *              the BAADDA7A pattern.
+     *
+     *  @return Number of bytes read successfully.
      */
-    void harvestBreakEvent(uint8_t socNum);
+    size_t readMp0OutBndMsg(uint8_t socNum,
+                            std::array<uint32_t, mp0OutBndMsgLen>& msg);
+
+    /** @brief Log the MP0 out-of-band message.
+     *
+     *  @param[in] socNum - Socket number.
+     *  @param[in] msg - Message bytes from readMp0OutBndMsg().
+     */
+    void logMp0OutBndMsg(
+        uint8_t socNum, const std::array<uint32_t, mp0OutBndMsgLen>& msg) const;
+
+    /** @brief Build a fatal CPER from the MP0 out-of-band message only.
+     *
+     *  @details Fallback used when the logging MCA bank cannot be read. It
+     *  stores the raw `Mp0OutBndMsg` bytes in a single-bank section so a
+     *  control plane failure is never recorded as empty.
+     *
+     *  @param[in] socNum - Socket number.
+     *  @param[in] notice - Message bytes the caller already read with
+     *             readMp0OutBndMsg(). If null, the message is read here.
+     *             Passing it avoids a second read, which would spend the
+     *             retry budget again on registers that already failed.
+     */
+    void harvestMp0OutBndMsg(
+        uint8_t socNum,
+        const std::array<uint32_t, mp0OutBndMsgLen>* notice = nullptr);
 
     /** @brief Clean up the fatal CPER record.
      *
