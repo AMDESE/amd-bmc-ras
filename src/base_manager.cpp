@@ -617,8 +617,11 @@ void Manager::processMcaBankSignatures(size_t sectionIdx, uint16_t numBanks)
         constexpr uint32_t mcaFruTextInMcaBit = 9;
         uint32_t mcaConfigLo = amd::ras::util::cper::fatalMcaDwordAt(
             record, n, mcaConfigLoOffset / 4);
+        bool hasFruText = ((mcaPspSynd1Lo != 0) || (mcaPspSynd1Hi != 0) ||
+                           (mcaPspSynd2Lo != 0) || (mcaPspSynd2Hi != 0)) &&
+                          ((mcaPspSynd1Lo & 0xFFU) != 0);
 
-        if ((mcaConfigLo & (1U << mcaFruTextInMcaBit)) != 0)
+        if (((mcaConfigLo & (1U << mcaFruTextInMcaBit)) != 0) && hasFruText)
         {
             amd::ras::util::cper::populateFruStringPspSynd(
                 rcd->SectionDescriptor[sectionIdx], mcaPspSynd1Lo,
