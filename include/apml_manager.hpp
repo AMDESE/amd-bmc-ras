@@ -13,6 +13,7 @@ extern "C"
 #include <sdbusplus/asio/connection.hpp>
 
 #include <map>
+#include <optional>
 #include <vector>
 
 namespace amd
@@ -120,6 +121,20 @@ class Manager : public amd::ras::Manager
         serviceStart, // service start: OOB config or processor info answers
         hostOn        // host power-on: the OOB config read answers
     };
+
+    /** @brief ASP boot status registers captured by harvestBreakEvent(). */
+    struct BreakEventStatus
+    {
+        std::optional<uint8_t> msg0; //!< SBRMI::MP0OutBndMsg0 (0x80)
+        std::optional<uint8_t> msg1; //!< SBRMI::MP0OutBndMsg1 (0x81)
+    };
+
+    /** @brief Boot status of the last break event, keyed by socket number. */
+    std::map<uint8_t, BreakEventStatus> breakEventStatus;
+
+    /** @brief Boot-time error recovery resets attempted since the last
+     *  BIOS post complete (successful boot). */
+    uint32_t bootTimeRecoveryAttempts = 0;
 
     /** @brief Outcome of the 6Ah fatal harvest delay override in the current
      *  host boot. PMFW accepts at most 5 overrides per boot and does not
@@ -372,6 +387,46 @@ class Manager : public amd::ras::Manager
      *  full clearSbrmiAlertMask() sequence still runs once PMFW answers.
      */
     void unmaskSbrmiAlertEarly();
+
+    /** @brief Check whether the ASP reports a boot-time fatal error.
+     *
+     *  @details Decodes SBRMI::MP0OutBndMsg0 as captured by
+     *  harvestBreakEvent(), without reading the registers again. 0xA1
+     *  (BOOT_TIME_ERROR_CODE) is a boot-time fatal error. The cached entry
+     *  for the socket is consumed.
+     *
+     *  @param[in] socNum - Socket that signaled RasStatus[reset_ctrl_err].
+     *  @param[out] errTypeId - Error Type ID (MP0OutBndMsg1[4:0]), valid only
+     *  when true is returned.
+     *
+     *  @return true if a boot-time error code was found.
+     */
+    bool isBootTimeError(uint8_t socNum, uint8_t& errTypeId);
+
+    /** @brief Get the configured boot-time error recovery limit.
+     *
+     *  @details Reads BootTimeErrorRecoveryCount from the RAS config. Defaults
+     *  to 1 if the attribute is missing (a config file kept from an older
+     *  image) or invalid.
+     *
+     *  @return Maximum number of recovery resets for consecutive boot-time
+     *  errors.
+     */
+    uint32_t getBootTimeRecoveryLimit();
+
+    /** @brief Execute the RAS recovery action for a fatal error.
+     *
+     *  @details Wraps amd::ras::util::rasRecoveryAction(). If
+     *  RasStatus[reset_ctrl_err] is set and the ASP reports a boot-time error
+     *  (MP0OutBndMsg0 == 0xA1), a cold reset is done at most
+     *  BootTimeErrorRecoveryCount times until the next BIOS post complete;
+     *  then the error is logged and recovery stops, to avoid a reset loop.
+     *  Otherwise the existing recovery policy applies unchanged.
+     *
+     *  @param[in] rasStatus - RasStatus byte describing the error.
+     *  @param[in] socNum - Socket that signaled the error.
+     */
+    void executeRecoveryAction(uint8_t rasStatus, uint8_t socNum);
 
     /** @brief decodes the APML_ALERT_L assertion cause by checking
      *  RAS status register.

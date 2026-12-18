@@ -116,6 +116,12 @@ constexpr const char* fatalDelayStateFile = "/run/amd-ras/fatal-harvest-delay";
 // failure only once every platformInitLogInterval attempts.
 constexpr int64_t platformInitRetrySec = 1;
 constexpr size_t platformInitLogInterval = 60;
+// SBRMI::MP0OutBndMsg registers (0x80-0x87) read by harvestBreakEvent() report
+// the ASP boot status: MP0OutBndMsg0 (status), MP0OutBndMsg1 (Error Type ID).
+constexpr int mp0OutBndMsg0Offset = 0;
+constexpr int mp0OutBndMsg1Offset = 1;
+constexpr uint8_t bootTimeErrorCode = 0xA1; // BOOT_TIME_ERROR_CODE
+constexpr uint8_t bootErrTypeIdMask = 0x1F; // MP0OutBndMsg1[4:0]
 
 void writeOobRegister(uint8_t info, uint32_t reg, uint32_t value)
 {
@@ -755,6 +761,16 @@ void Manager::init()
                     cfLatchLogged = false;
                     watchdogTimerCounter++;
 
+                    // BIOS post complete: the host booted, so a later
+                    // boot-time error gets the full recovery budget again.
+                    if (bootTimeRecoveryAttempts != 0)
+                    {
+                        lg2::info("BIOS post complete. Boot-time error "
+                                  "recovery counter cleared (was {COUNT})",
+                                  "COUNT", bootTimeRecoveryAttempts);
+                        bootTimeRecoveryAttempts = 0;
+                    }
+
                     // Soft repairs do not survive the host reset
                     amd::ras::util::ppr::resetRuntimePprHistory();
 
@@ -988,6 +1004,122 @@ void Manager::clearSbrmiAlertMask(uint8_t socNum)
     runTimeErrorInfoCheck(mcaErr, interruptMode);
     runTimeErrorInfoCheck(dramCeccErr, interruptMode);
     runTimeErrorInfoCheck(pcieErr, interruptMode);
+}
+
+bool Manager::isBootTimeError(uint8_t socNum, uint8_t& errTypeId)
+{
+    // MP0OutBndMsg0/1 were read by harvestBreakEvent() and kept here
+    auto it = breakEventStatus.find(socNum);
+    if (it == breakEventStatus.end())
+    {
+        lg2::error("Socket {SOC}: MP0OutBndMsg status was not harvested", "SOC",
+                   socNum);
+        return false;
+    }
+
+    const BreakEventStatus status = it->second;
+    breakEventStatus.erase(it);
+
+    if (!status.msg0.has_value())
+    {
+        return false;
+    }
+
+    lg2::info("Socket {SOC}: MP0OutBndMsg0 = {VAL}", "SOC", socNum, "VAL",
+              lg2::hex, *status.msg0);
+
+    if (*status.msg0 != bootTimeErrorCode)
+    {
+        return false;
+    }
+
+    errTypeId =
+        status.msg1.has_value() ? (*status.msg1 & bootErrTypeIdMask) : 0;
+
+    lg2::error(
+        "Socket {SOC}: Boot-time fatal error reported by ASP. Error Type ID: {ID}",
+        "SOC", socNum, "ID", lg2::hex, errTypeId);
+    return true;
+}
+
+uint32_t Manager::getBootTimeRecoveryLimit()
+{
+    constexpr uint32_t defaultLimit = 1;
+    // MaxBoundLimit of BootTimeErrorRecoveryCount in ras_config.json
+    constexpr int64_t maxLimit = 10;
+
+    try
+    {
+        auto value = configMgr.getAttribute("BootTimeErrorRecoveryCount");
+        if (const auto* limit = std::get_if<int64_t>(&value))
+        {
+            if (*limit >= 0)
+            {
+                return static_cast<uint32_t>(std::min(*limit, maxLimit));
+            }
+        }
+    }
+    catch (const std::exception&)
+    {
+        // A config file kept from an older image has no such attribute
+        lg2::info("BootTimeErrorRecoveryCount not configured, using {LIMIT}",
+                  "LIMIT", defaultLimit);
+    }
+
+    return defaultLimit;
+}
+
+void Manager::executeRecoveryAction(uint8_t rasStatus, uint8_t socNum)
+{
+    amd::ras::config::Manager::AttributeValue resetSignalVal =
+        configMgr.getAttribute("ResetSignalType");
+    std::string* resetSignal = std::get_if<std::string>(&resetSignalVal);
+
+    amd::ras::config::Manager::AttributeValue systemRecoveryVal =
+        configMgr.getAttribute("SystemRecoveryMode");
+    std::string* systemRecovery = std::get_if<std::string>(&systemRecoveryVal);
+
+    // Boot-time error recovery applies only when RasStatus[reset_ctrl_err] is
+    // set and the recovery policy allows resetting the system.
+    uint8_t errTypeId = 0;
+    if ((rasStatus & sysMgmtCtrlErr) && (systemRecovery != nullptr) &&
+        (resetSignal != nullptr) && (*systemRecovery != "NO_RESET") &&
+        isBootTimeError(socNum, errTypeId))
+    {
+        const uint32_t limit = getBootTimeRecoveryLimit();
+        const uint32_t attempts = bootTimeRecoveryAttempts;
+
+        if (attempts < limit)
+        {
+            bootTimeRecoveryAttempts = attempts + 1;
+
+            const std::string msg = std::format(
+                "Boot-time error (Error Type ID 0x{:x}) detected. Triggering "
+                "cold reset to recover (attempt {} of {}).",
+                errTypeId, attempts + 1, limit);
+            lg2::error("Socket {SOC}: {MSG}", "SOC", socNum, "MSG", msg);
+            amd::ras::util::postRedfishEvent(
+                "OpenBMC.0.1.CPUError", msg,
+                "xyz.openbmc_project.Logging.Entry.Level.Critical");
+
+            amd::ras::util::triggerColdReset(resetSignal);
+        }
+        else
+        {
+            const std::string msg = std::format(
+                "Boot-time error (Error Type ID 0x{:x}) persists after {} "
+                "recovery attempt(s). Stopping recovery.",
+                errTypeId, attempts);
+            lg2::error("Socket {SOC}: {MSG}", "SOC", socNum, "MSG", msg);
+            amd::ras::util::postRedfishEvent(
+                "OpenBMC.0.1.CPUError", msg,
+                "xyz.openbmc_project.Logging.Entry.Level.Critical");
+        }
+        return;
+    }
+
+    amd::ras::util::rasRecoveryAction(node, rasStatus, systemRecovery,
+                                      resetSignal);
 }
 
 bool Manager::unmaskSbrmiAlert(uint8_t socNum, bool logFailure)
@@ -1949,6 +2081,10 @@ void Manager::harvestBreakEvent(uint8_t socNum)
                                       uCode, breakEvent);
     memcpy(rcd->SectionDescriptor[socNum].FruString, &socNum, sizeof(socNum));
 
+    // Drop any stale boot status from a previous event on this socket
+    breakEventStatus.erase(socNum);
+    BreakEventStatus status;
+
     for (int offset : std::views::iota(0, regCount))
     {
         ret = readOobRegister(socNum, baseReg + offset, &buff);
@@ -1963,7 +2099,20 @@ void Manager::harvestBreakEvent(uint8_t socNum)
 
         lg2::debug("Register {REG}: Read Value: {VAL}\n", "REG", lg2::hex,
                    baseReg + offset, "VAL", lg2::hex, buff);
+
+        if (offset == mp0OutBndMsg0Offset)
+        {
+            status.msg0 = buff;
+        }
+        else if (offset == mp0OutBndMsg1Offset)
+        {
+            status.msg1 = buff;
+        }
     }
+
+    // Kept so the recovery action can decode the ASP boot status without
+    // reading the registers again
+    breakEventStatus[socNum] = status;
 
     constexpr uint8_t crashDataSize = 32;
     rcd->ErrorRecord[socNum].RegisterArraySize = crashDataSize;
@@ -2647,19 +2796,7 @@ bool Manager::decodeInterrupt(uint8_t socNum)
                 }
                 if (recoveryAction == true)
                 {
-                    amd::ras::config::Manager::AttributeValue ResetSignalVal =
-                        configMgr.getAttribute("ResetSignalType");
-                    std::string* resetSignal =
-                        std::get_if<std::string>(&ResetSignalVal);
-
-                    amd::ras::config::Manager::AttributeValue
-                        SystemRecoveryVal =
-                            configMgr.getAttribute("SystemRecoveryMode");
-                    std::string* systemRecovery =
-                        std::get_if<std::string>(&SystemRecoveryVal);
-
-                    amd::ras::util::rasRecoveryAction(node, buf, systemRecovery,
-                                                      resetSignal);
+                    executeRecoveryAction(buf, socNum);
                 }
 
                 if (rcd->SectionDescriptor != nullptr)
