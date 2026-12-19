@@ -93,3 +93,43 @@ install_data(
     ['service_files/com.amd.RAS@.service'],
     install_dir: systemd.get_pkgconfig_variable('systemdsystemunitdir'),
 )
+
+if get_option('tests')
+    gtest_dep = dependency('gtest', main: true)
+    test_sources = []
+    foreach s : sources
+        if s != 'src/main.cpp'
+            test_sources += s
+        endif
+    endforeach
+    # The tests read the config from the source tree, not from /usr/share.
+    test_cpp_args = []
+    foreach a : cpp_args
+        if not a.startswith('-DSRC_CONFIG_FILE') and not a.startswith('-DSRC_PLATFORM_DEFAULT_FILE')
+            test_cpp_args += a
+        endif
+    endforeach
+    test_cpp_args += '-DSRC_CONFIG_FILE="' + meson.current_source_dir() + '/config/ras_config.json"'
+    test_cpp_args += '-DSRC_PLATFORM_DEFAULT_FILE="' + meson.current_source_dir() + '/config/platform_default.json"'
+    wrap_args = []
+    foreach f : [
+        'esmi_oob_read_byte',
+        'esmi_oob_write_byte',
+        'esmi_oob_cpuid',
+        'read_ras_df_err_validity_check',
+        'read_ras_df_err_dump',
+        'sleep',
+    ]
+        wrap_args += '-Wl,--wrap=' + f
+    endforeach
+    test_exe = executable(
+        'control-plane-test',
+        test_sources + ['tests/fake_apml.cpp', 'tests/control_plane_test.cpp'],
+        include_directories: include_directories('include', 'tests'),
+        dependencies: deps + [gtest_dep],
+        cpp_args: test_cpp_args + boost_args + ['-fno-access-control', '-include', 'cstddef'],
+        link_args: wrap_args,
+        build_by_default: false,
+    )
+    test('control-plane', test_exe)
+endif
