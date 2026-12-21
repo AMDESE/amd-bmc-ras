@@ -321,11 +321,12 @@ void dumpProcessorError(const std::shared_ptr<FatalCperRecord>& fatalPtr,
 {
     /*bit 0: APIC_ID Valid
       bit 1: CPUID Valid
-      bit 2: RSVD
-      bits 3-7: RSVD
+      bits 2-7: Number of Processor Error Info structures present
+                (PROC_ERR_INFO_NUM = 1 for fatal crashdumps)
       bits 8-13: Number of Processor Context Info structures present
       bits 14-63: RSVD*/
-    fatalPtr->ErrorRecord[sectionIdx].ProcError.ValidFields = tripleBit;
+    fatalPtr->ErrorRecord[sectionIdx].ProcError.ValidFields =
+        tripleBit | (singleBit << doubleBit);
     memcpy(&fatalPtr->ErrorRecord[sectionIdx].ProcError.CpuIdInfo[0],
            &cpuId[sectionIdx].eax, sizeof(uint32_t));
     memcpy(
