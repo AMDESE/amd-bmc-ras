@@ -131,8 +131,8 @@ static void packPayload(const DpprclRepairEntry& e, uint16_t payload[10])
 static RepairKey makeRepairKey(uint8_t socNum, const DpprclRepairEntry& e,
                                bool isEcsRow)
 {
-    // An ECS row entry sets no row, chip select or sub-channel: its target is
-    // the translated DRAM address, so key it on that address.
+    // An ECS row entry sets no row or chip select: its target is the
+    // translated DRAM address, so key it on that address.
     return RepairKey{socNum,       e.Socket,     e.Channel,
                      e.SubChannel, e.ChipSelect, e.RankMultiplier,
                      e.Bank,       e.Row,
@@ -404,10 +404,14 @@ void generatePprJsonFiles(const std::shared_ptr<McaRuntimeCperRecord>& ptr,
             const uint8_t iod  = static_cast<uint8_t>((mcaIpid >> 44) & 0xFU);
             const uint8_t umcN = static_cast<uint8_t>((mcaIpid >> 20) & 0xFU);
 
+            // Each UMC drives one sub-channel of a DIMM, so the sub-channel
+            // is the UMC instance, as in the x86 BIOS (normalizedChannelId %
+            // CHANNEL_PER_UMC). MCA_SYND does not tell the two UMCs apart.
+            e.SubChannel = static_cast<uint8_t>(umcN % 2U);
+
             if (ece == errCodeDramEcc)
             {
                 e.ChipSelect = static_cast<uint8_t>( mcaSynd        & 0x7U);
-                e.SubChannel = static_cast<uint8_t>((mcaSynd >>  4) & 0x1U);
 
                 if (transAddrValid)
                 {
