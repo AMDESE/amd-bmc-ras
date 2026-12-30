@@ -13,6 +13,7 @@ extern "C"
 #include <sdbusplus/asio/connection.hpp>
 
 #include <map>
+#include <optional>
 #include <vector>
 
 namespace amd
@@ -96,6 +97,44 @@ class Manager : public amd::ras::Manager
     /** @brief Retries a rejected fatal harvest delay override. */
     boost::asio::steady_timer fatalDelayRetryTimer;
     int fatalDelayRetryCount;
+    /** @brief Retries the PMFW-dependent initialization while PMFW is not
+     *  serving mailbox commands, so the io loop never waits for it. */
+    boost::asio::steady_timer platformInitRetryTimer;
+    /** @brief Retries the early SBRMI alert unmask. */
+    boost::asio::steady_timer unmaskRetryTimer;
+    /** @brief Consecutive failed initialization attempts (log throttling). */
+    size_t platformInitAttempts = 0;
+    /** @brief Consecutive early unmask attempts (log throttling). */
+    size_t unmaskAttempts = 0;
+    /** @brief The CPUID of every socket was read once PMFW answered. */
+    bool cpuIdsRead = false;
+    /** @brief Generation of the initialization retry chain. A new request or
+     *  the host power-off starts a new generation, so a completed wait that
+     *  was already queued when its timer was cancelled does nothing. */
+    uint32_t initRetryGeneration = 0;
+    /** @brief Generation of the early unmask retry chain (as above). */
+    uint32_t unmaskRetryGeneration = 0;
+
+    /** @brief What started the PMFW-dependent initialization. */
+    enum class InitTrigger
+    {
+        serviceStart, // service start: OOB config or processor info answers
+        hostOn        // host power-on: the OOB config read answers
+    };
+
+    /** @brief ASP boot status registers captured by harvestBreakEvent(). */
+    struct BreakEventStatus
+    {
+        std::optional<uint8_t> msg0; //!< SBRMI::MP0OutBndMsg0 (0x80)
+        std::optional<uint8_t> msg1; //!< SBRMI::MP0OutBndMsg1 (0x81)
+    };
+
+    /** @brief Boot status of the last break event, keyed by socket number. */
+    std::map<uint8_t, BreakEventStatus> breakEventStatus;
+
+    /** @brief Boot-time error recovery resets attempted since the last
+     *  BIOS post complete (successful boot). */
+    uint32_t bootTimeRecoveryAttempts = 0;
 
     /** @brief Outcome of the 6Ah fatal harvest delay override in the current
      *  host boot. PMFW accepts at most 5 overrides per boot and does not
@@ -286,8 +325,108 @@ class Manager : public amd::ras::Manager
      *  Block ID's are selected based on the platform that needs to be
      *  harvested during a crashdump. It also invokes
      *  clearSbrmiAlertMask() API to clear Sbrmi::AlertMask bit
+     *
+     *  The first initialization makes a single attempt to read the processor
+     *  info; it never waits for PMFW, as it runs on the io_context thread.
+     *
+     *  @return true if the platform is initialized, false if the processor
+     *  did not answer yet and the caller should retry later.
      */
-    void platformInitialize();
+    bool platformInitialize();
+
+    /** @brief Run the PMFW-dependent initialization without blocking.
+     *
+     *  @details Makes one attempt (tryPlatformInitialize()). While PMFW is
+     *  not serving mailbox commands (for example after a boot-time error) a
+     *  retry is scheduled every second on the io_context, so APML alert
+     *  handling keeps running. A new call replaces a pending retry; the host
+     *  power-off cancels it.
+     *
+     *  @param[in] trigger - Service start or host power-on.
+     */
+    void initializeWhenReady(InitTrigger trigger);
+
+    /** @brief One attempt of the PMFW-dependent initialization.
+     *
+     *  @details Service start: the OOB config read, or the processor info
+     *  read when the OOB config command is unknown, must succeed. Host
+     *  power-on: the OOB config read must succeed. Then platformInitialize()
+     *  runs, and the CPUIDs are read once.
+     *
+     *  @param[in] trigger - Service start or host power-on.
+     *
+     *  @return true if the initialization completed.
+     */
+    bool tryPlatformInitialize(InitTrigger trigger);
+
+    /** @brief Read the CPUID of every configured socket. */
+    void readCpuIds();
+
+    /** @brief Clear only the SBRMI control register alert mask bit.
+     *
+     *  @details Single read-modify-write of the SBRMI control register to
+     *  unmask APML_ALERT_L, followed by a read of the read-to-clear SB-TSI
+     *  status (SB-TSI shares APML_ALERT_L, see clearSbrmiAlertMask()). Unlike
+     *  clearSbrmiAlertMask(), it does not clear the SBRMI alert status
+     *  registers and needs no PMFW mailbox, so a latched error is preserved
+     *  and asserts the alert once unmasked.
+     *
+     *  @param[in] socNum - Socket number of the processor.
+     *  @param[in] logFailure - Log a failed register access.
+     *
+     *  @return true if the mask was cleared, false otherwise.
+     */
+    bool unmaskSbrmiAlert(uint8_t socNum, bool logFailure);
+
+    /** @brief Unmask APML_ALERT_L on all sockets without waiting for PMFW.
+     *
+     *  @details Boot-time errors can be raised before PMFW is ready, and PMFW
+     *  may never become ready after such an error. One quick attempt per
+     *  socket, retried every second until all sockets are unmasked or the
+     *  host powers off. Called at service start and at host power-on. The
+     *  full clearSbrmiAlertMask() sequence still runs once PMFW answers.
+     */
+    void unmaskSbrmiAlertEarly();
+
+    /** @brief Check whether the ASP reports a boot-time fatal error.
+     *
+     *  @details Decodes SBRMI::MP0OutBndMsg0 as captured by
+     *  harvestBreakEvent(), without reading the registers again. 0xA1
+     *  (BOOT_TIME_ERROR_CODE) is a boot-time fatal error. The cached entry
+     *  for the socket is consumed.
+     *
+     *  @param[in] socNum - Socket that signaled RasStatus[reset_ctrl_err].
+     *  @param[out] errTypeId - Error Type ID (MP0OutBndMsg1[4:0]), valid only
+     *  when true is returned.
+     *
+     *  @return true if a boot-time error code was found.
+     */
+    bool isBootTimeError(uint8_t socNum, uint8_t& errTypeId);
+
+    /** @brief Get the configured boot-time error recovery limit.
+     *
+     *  @details Reads BootTimeErrorRecoveryCount from the RAS config. Defaults
+     *  to 1 if the attribute is missing (a config file kept from an older
+     *  image) or invalid.
+     *
+     *  @return Maximum number of recovery resets for consecutive boot-time
+     *  errors.
+     */
+    uint32_t getBootTimeRecoveryLimit();
+
+    /** @brief Execute the RAS recovery action for a fatal error.
+     *
+     *  @details Wraps amd::ras::util::rasRecoveryAction(). If
+     *  RasStatus[reset_ctrl_err] is set and the ASP reports a boot-time error
+     *  (MP0OutBndMsg0 == 0xA1), a cold reset is done at most
+     *  BootTimeErrorRecoveryCount times until the next BIOS post complete;
+     *  then the error is logged and recovery stops, to avoid a reset loop.
+     *  Otherwise the existing recovery policy applies unchanged.
+     *
+     *  @param[in] rasStatus - RasStatus byte describing the error.
+     *  @param[in] socNum - Socket that signaled the error.
+     */
+    void executeRecoveryAction(uint8_t rasStatus, uint8_t socNum);
 
     /** @brief decodes the APML_ALERT_L assertion cause by checking
      *  RAS status register.

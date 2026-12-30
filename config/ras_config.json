@@ -22,6 +22,13 @@
             }
         },
         {
+            "BootTimeErrorRecoveryCount": {
+                "Description": "Maximum number of cold reset attempts to recover from consecutive boot-time errors (MP0OutBndMsg0 = 0xA1). The count is cleared at BIOS post complete (successful boot)",
+                "Value": 1,
+                "MaxBoundLimit": 10
+            }
+        },
+        {
             "HarvestMicrocode": {
                 "Description": "Harvest microcode version",
                 "Value": false
